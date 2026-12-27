@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory() as tmp:
             except OSError:
                 time.sleep(0.15)
         with sync_playwright() as d:
-            browser = d.chromium.launch(executable_path="/usr/bin/chromium")
+            browser = d.chromium.launch(executable_path=os.getenv("WORKSPACE_CHROMIUM", "/usr/bin/chromium") or None)
             page = browser.new_page(
                 locale="ru-RU", viewport=dict(width=1440, height=940)
             )

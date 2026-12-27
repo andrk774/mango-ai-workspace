@@ -18,7 +18,14 @@ docker image load -i ../images.tar.gz
 docker compose up -d --no-build --pull never --wait
 ```
 
-**Если используете исходники**, выполните сборку и запуск.
+**Для установки из Git** скачайте проект и перейдите в его корень. Если копия уже есть, начните со сборки в каталоге с файлом `compose.yaml`.
+
+```sh
+git clone https://github.com/andrk774/mango-ai-workspace.git
+cd mango-ai-workspace
+```
+
+Соберите и запустите веб-службу.
 
 ```sh
 docker compose build web

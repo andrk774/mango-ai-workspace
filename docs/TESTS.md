@@ -14,6 +14,8 @@ RUN_SANDBOX=1 python tests/browser.py
 python tests/docker_check.py
 ```
 
+Если установили Chromium командой `python -m playwright install chromium`, задайте `WORKSPACE_CHROMIUM=""` для выбора браузера Playwright.
+
 Тест Compose требует свободного имени `mango-ai-workspace-web-1`. Он создаёт собственный проект, том и сеть со случайным именем и убирает их после теста. Для теста NAS используйте `tests/store_check.py` в обновлённом проекте NAS по инструкции `docs/HOST.md`.
 
 | Проверка в среде разработки | Результат |
