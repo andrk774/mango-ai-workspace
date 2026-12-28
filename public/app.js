@@ -414,9 +414,11 @@ function usage() {
  <p class="muted">Показаны известные токены и расходы модели в долларах США. Учитываются также попытки, отмены и локальные команды. Электричество и сервер не включены.</p>`,
   );
 }
-function modelInfo() {
+async function modelInfo() {
+  const state = await api(url('/model-status'));
+  const labels = {not_configured:'Не настроена', invalid_configuration:'Проверьте настройки адреса', unavailable:'Сервер не отвечает', not_installed:'Модель не установлена', installed:'Установлена, загрузится при запросе', ready:'Загружена в память'};
   dialog(
-    "Подключение моделей",
+    "Подключение моделей · " + (labels[state.state] || state.state),
     `<p class="muted">Рабочие профили задаёт администратор. Внешние провайдеры могут требовать оплату. Доступ к Claude не нужен для работы с другими моделями.</p>${Object.entries(
       me.names,
     )

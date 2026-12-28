@@ -446,6 +446,14 @@ def cancel(req: Request, pid: str, jid: str):
     return {"ok": True}
 
 
+@app.get(P + "/model-status")
+def model_status(req: Request, pid: str):
+    with s.db() as c:
+        s.role(c, s.user(c, req), pid)
+    from model_status import status
+    return status()
+
+
 class Task(Edit):
     path: str = Field(max_length=240)
     question: str = Field(min_length=1, max_length=4000)

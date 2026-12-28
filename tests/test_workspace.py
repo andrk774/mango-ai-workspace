@@ -60,7 +60,7 @@ class Workspace(unittest.TestCase):
         self.file = dict(path="note.txt", text="hello", rev=1)
 
     def test_roles(self):
-        for path in ("", "/export", "/versions/1", "/jobs"):
+        for path in ("", "/export", "/versions/1", "/jobs", "/model-status"):
             self.assertEqual(self.b.get(self.u + path).status_code, 404)
         self.assertEqual(self.b.put(self.u + "/files", json=self.file).status_code, 404)
         for level, status in [("read", 403), ("edit", 200), ("remove", 404)]:
