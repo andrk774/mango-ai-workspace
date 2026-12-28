@@ -427,7 +427,7 @@ def jobs(req: Request, pid: str, known: str = ""):
                 return None
         return rows(
             c,
-            "SELECT id,rev,path,kind,prompt,provider,model,status,answer,author,created FROM jobs WHERE project=? ORDER BY rowid DESC LIMIT 40",
+            "SELECT id,rev,path,kind,prompt,provider,model,status,answer,author,created,(SELECT value FROM job_metrics WHERE job_metrics.id=jobs.id) AS metrics FROM jobs WHERE project=? ORDER BY rowid DESC LIMIT 40",
             pid,
         )
 
