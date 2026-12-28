@@ -90,6 +90,10 @@ def account(name, raw=None, reset=False, subject=None):
             ).rowcount:
                 raise ValueError("Нет пользователя")
             c.execute("DELETE FROM sessions WHERE name=?", (name,))
+            c.execute(
+                "UPDATE jobs SET status='cancelled',lease=NULL WHERE author=? AND status IN ('running','queued')",
+                (name,),
+            )
         else:
             c.execute("INSERT INTO users VALUES(?,?,?)", (name, salt, secret))
         if subject:

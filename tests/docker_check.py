@@ -72,7 +72,14 @@ def check():
             )
             info = json.loads(run("docker", "inspect", NAME))[0]
             assert info["Config"]["Labels"]["com.docker.compose.project"] == project
-            assert info["HostConfig"]["ReadonlyRootfs"]
+            host = info["HostConfig"]
+            assert host["ReadonlyRootfs"] and not host["Privileged"]
+            assert "ALL" in host["CapDrop"]
+            assert "no-new-privileges:true" in host["SecurityOpt"]
+            assert info["NetworkSettings"]["Ports"]["8460/tcp"] == [
+                {"HostIp": "127.0.0.1", "HostPort": str(port)}
+            ]
+            assert int(run("docker", "exec", NAME, "id", "-u")) > 0
             assert [
                 (m["Type"], m["Destination"])
                 for m in info["Mounts"]

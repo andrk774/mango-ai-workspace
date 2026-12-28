@@ -230,6 +230,71 @@ class Workspace(unittest.TestCase):
         self.a.put(self.u + "/files", json=self.file).raise_for_status()
         self.assertFalse(manage.finish(dict(job, error="late")))
 
+    def test_deadline_applies_even_without_polling(self):
+        manage.take({})
+        self.ask().raise_for_status()
+        job = manage.take({})
+        with patch.object(s, "now", return_value=s.now() + 241):
+            self.assertFalse(manage.finish(dict(job, result=["late", 0, 0, 0])))
+        row = self.a.get(self.u + "/jobs").json()[0]
+        self.assertEqual((row["status"], row["answer"]), ("expired", ""))
+        start = s.now()
+
+        def delayed(*args):
+            clock.return_value = start + 241
+            return "late", 1, 1, 0
+
+        with (
+            patch.dict(os.environ, OLLAMA_URL="http://localhost:11434"),
+            patch.object(s, "now", return_value=start) as clock,
+            patch.object(assist, "ollama", side_effect=delayed),
+        ):
+            row = self.ask("ollama").json()
+        self.assertEqual((row["status"], row["answer"]), ("expired", ""))
+
+    def test_password_reset_cancels_author_jobs(self):
+        manage.take({})
+        self.ask().raise_for_status()
+        running = manage.take({})
+        other = self.a.post("/api/projects", json={"title": "Второй"}).json()["id"]
+        self.a.post(
+            "/api/projects/" + other + "/ask",
+            json=dict(
+                provider="shell", confirm=True, question="check", path="main.py", rev=1
+            ),
+        ).raise_for_status()
+        s.account("anna", "another-test-password", reset=True)
+        self.assertEqual(self.a.get(self.u).status_code, 401)
+        self.assertFalse(manage.finish(dict(running, error="late")))
+        self.assertIsNone(manage.take({}))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_private_archives(self):
+        src = s.HOME / "source"
+        src.mkdir()
+        (src / "example.txt").write_text("example")
+        dest = s.HOME / "export.zip"
+        previous = os.umask(0o022)
+        try:
+            saved = manage.backup()
+            with (
+                patch.object(sys, "argv", ["bridge", "pack", str(src), str(dest)]),
+                patch("builtins.print"),
+            ):
+                bridge.main()
+        finally:
+            os.umask(previous)
+        for path in (saved, dest):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_interrupted_backup_removes_partial_snapshot(self):
+        # Simulate a schema error after SQLite has already copied the source.
+        with s.db(True) as c:
+            c.execute("DROP TABLE attempts")
+        with self.assertRaises(sqlite3.OperationalError):
+            manage.backup()
+        self.assertFalse(list((s.HOME / "backups").iterdir()))
+
     def test_backup(self):
         import contextlib
 
@@ -317,6 +382,67 @@ class Workspace(unittest.TestCase):
             self.assertEqual(
                 (usage["input"], usage["output"], usage["priced"]), (100, 4, 0)
             )
+
+    def test_confirm_must_be_explicit_and_secrets_are_not_queued(self):
+        marker = "ghp_" + "x" * 36
+        with self.assertRaises(ValueError):
+            files.validate({marker + ".txt": "note"})
+        manage.take({})
+        with (
+            patch.dict(os.environ, OLLAMA_URL="http://localhost:11434"),
+            patch.object(assist, "ollama") as model,
+        ):
+            self.assertEqual(self.ask("ollama", confirm="yes").status_code, 422)
+            for provider in ("shell", "local", "ollama"):
+                result = self.a.post(
+                    self.u + "/ask",
+                    json=dict(
+                        provider=provider,
+                        confirm=True,
+                        question="note " + marker,
+                        rev=1,
+                        path="main.py",
+                    ),
+                )
+                self.assertEqual(result.status_code, 400)
+                self.assertNotIn(marker, result.text)
+            model.assert_not_called()
+        self.assertEqual(self.a.get(self.u + "/jobs").json(), [])
+        self.assertEqual(self.a.get(self.u).json()["today"], 0)
+
+    def test_existing_queue_checked_before_handoff(self):
+        manage.take({})
+        job = self.ask().json()
+        marker = "ghp_" + "y" * 36
+        with s.db(True) as c:
+            c.execute("UPDATE jobs SET prompt=? WHERE id=?", (marker, job["id"]))
+        with patch.object(s, "read") as read:
+            self.assertIsNone(manage.take({}))
+            read.assert_not_called()
+        history = self.a.get(self.u + "/jobs")
+        self.assertNotIn(marker, history.text)
+        self.assertEqual(history.json()[0]["status"], "failed")
+
+    def test_protected_results_are_not_shared_or_recorded_as_free(self):
+        marker = "ghp_" + "z" * 36
+        with (
+            patch.dict(os.environ, OLLAMA_URL="http://localhost:11434"),
+            patch.object(assist, "ollama", return_value=(marker, 4, 3, None)),
+        ):
+            result = self.ask("ollama")
+            self.assertEqual(result.json()["status"], "failed")
+            self.assertNotIn(marker, result.text)
+        manage.take({})
+        self.ask().raise_for_status()
+        job = manage.take({})
+        self.assertTrue(manage.finish(dict(job, result=[marker, None, None, 0])))
+        history = self.a.get(self.u + "/jobs")
+        self.assertNotIn(marker, history.text)
+        self.assertEqual([row["status"] for row in history.json()], ["failed"] * 2)
+        project = self.a.get(self.u).json()
+        self.assertEqual(project["today"], 2)
+        usage = next(u for u in project["usage"] if u["provider"] == "ollama")
+        self.assertEqual((usage["input"], usage["output"]), (4, 3))
 
     def test_cloud(self):
         cfg = {"claude": "test"}

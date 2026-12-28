@@ -450,7 +450,7 @@ class Task(Edit):
     path: str = Field(max_length=240)
     question: str = Field(min_length=1, max_length=4000)
     provider: str = Field(default="local", max_length=20)
-    confirm: bool = False
+    confirm: bool = Field(default=False, strict=True)
 
 
 @app.post(P + "/ask")
@@ -478,6 +478,10 @@ def ask(req: Request, pid: str, d: Task):
             s.error("Файл отсутствует", 404)
         if d.provider not in ("shell", "local") and len(body) > 30000:
             s.error("Выберите файл до 30 000 символов")
+        # Older revisions predate checks on filenames.
+        files.check_secrets(d.path)
+        # The question or terminal command is shared in project history.
+        files.check_secrets(d.question)
         job = assist.enqueue(
             c,
             p,
@@ -498,6 +502,7 @@ def ask(req: Request, pid: str, d: Task):
         )
         with s.db(True) as c:
             s.role(c, s.user(c, req), pid, "edit")
+            assist.expire(c)
             assist.record(c, job, result)
             r = c.execute(
                 "SELECT id,status,answer FROM jobs WHERE id=?", (job["id"],)

@@ -109,7 +109,7 @@ def main():
         src = snapshot(args.folder)
         if args.zip.resolve().is_relative_to(args.folder.resolve()):
             raise ValueError("Сохраните архив вне исходной папки")
-        with args.zip.open("xb") as f:
+        with open(args.zip, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
             f.write(files.pack(src))
         print(len(src), "файлов. Проверьте содержимое архива перед отправкой.")
     elif args.mode == "diff":

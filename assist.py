@@ -207,9 +207,13 @@ def record(c, j, result):
     )
     if type(cost) not in (int, float) or not 0 <= cost < 2**53:
         cost = None
+    status = "done"
+    if files.SECRET.search(answer):
+        status = "failed"
+        answer = "Ответ скрыт. Обнаружен возможный ключ."
     if not c.execute(
-        "UPDATE jobs SET status='done',answer=?,updated=?,lease=NULL WHERE id=? AND status='running'",
-        (answer, s.now(), j["id"]),
+        "UPDATE jobs SET status=?,answer=?,updated=?,lease=NULL WHERE id=? AND status='running'",
+        (status, answer, s.now(), j["id"]),
     ).rowcount:
         return
     c.execute(
@@ -219,7 +223,7 @@ def record(c, j, result):
 
 def expire(c):
     c.execute(
-        """UPDATE jobs SET status='expired',lease=NULL WHERE status IN ('queued','running') AND updated<?""",
+        """UPDATE jobs SET status='expired',lease=NULL WHERE status IN ('queued','running') AND updated<=?""",
         (s.now() - 240,),
     )
 

@@ -6,6 +6,7 @@ import json
 import getpass
 import secrets
 import sqlite3
+import tempfile
 import time
 import argparse
 import contextlib
@@ -13,6 +14,19 @@ import shutil
 from pathlib import Path
 import store as s
 import assist
+import files
+
+
+@contextlib.contextmanager
+def private_snapshot(directory):
+    # SQLite must never create this file with the process's default permissions.
+    fd, name = tempfile.mkstemp(dir=directory, suffix=".partial")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        yield tmp
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def backup():
@@ -24,7 +38,15 @@ def backup():
         + secrets.token_hex(3)
         + ".sqlite"
     )
-    tmp = path.with_suffix(".partial")
+    with private_snapshot(target) as tmp:
+        write_backup(tmp)
+        os.link(tmp, path)
+    for expired in sorted(target.glob("????????-??????-??????.sqlite"))[:-14]:
+        expired.unlink()
+    return path
+
+
+def write_backup(tmp):
     with (
         contextlib.closing(sqlite3.connect(s.HOME / "workspace.db")) as src,
         contextlib.closing(sqlite3.connect(tmp)) as dst,
@@ -43,10 +65,6 @@ def backup():
             or dst.execute("PRAGMA foreign_key_check").fetchone()
         ):
             raise ValueError("Ошибка проверки базы")
-    tmp.rename(path)
-    for expired in sorted(target.glob("????????-??????-??????.sqlite"))[:-14]:
-        expired.unlink()
-    return path
 
 
 def restore(src):
@@ -56,8 +74,7 @@ def restore(src):
     db = s.HOME / "workspace.db"
     if any(s.HOME.glob("workspace.db*")):
         raise ValueError("Восстановление возможно только в пустой том")
-    tmp = s.HOME / ("recover-" + secrets.token_hex(10) + ".partial")
-    try:
+    with private_snapshot(s.HOME) as tmp:
         with (
             contextlib.closing(
                 sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)
@@ -80,10 +97,7 @@ def restore(src):
                 "UPDATE jobs SET status='cancelled',lease=NULL WHERE status IN ('queued','running')"
             )
             target.commit()
-        tmp.chmod(0o600)
         os.link(tmp, db)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 def auto_backup():
@@ -114,6 +128,13 @@ def take(providers):
             return
         p = s.role(c, job["author"], job["project"], "edit", job["rev"])
         provider = job["provider"]
+        # A job may have been queued by an older version before this upgrade.
+        if files.SECRET.search(job["prompt"]) or files.SECRET.search(job["path"]):
+            c.execute(
+                "UPDATE jobs SET status='failed',prompt='',path='',answer=?,updated=? WHERE id=?",
+                ("Обнаружен возможный ключ.", s.now(), job["id"]),
+            )
+            return
         if provider != "shell":
             # Recheck at handoff, before loading the project or sharing any file.
             reason = None
@@ -151,6 +172,7 @@ def take(providers):
 
 def finish(report):
     with s.db(True) as c:
+        assist.expire(c)
         job = c.execute(
             "SELECT * FROM jobs WHERE id=? AND status='running' AND lease=?",
             (report["id"], report["lease"]),

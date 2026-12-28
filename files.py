@@ -26,6 +26,16 @@ if __name__ == "__main__":
 }
 
 
+SECRET = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|github_pat_\w{25,}|gh[pousr]_\w{32,}|sk-(?:ant-|proj-)[\w-]{20,}"
+)
+
+
+def check_secrets(text):
+    if SECRET.search(text):
+        raise ValueError("Обнаружен возможный ключ. Удалите секреты и повторите.")
+
+
 def path(s):
     parts = s.split("/")
     if (
@@ -93,6 +103,7 @@ def validate(files):
     size = 0
     for name, body in files.items():
         key = unicodedata.normalize("NFC", path(name)).casefold()
+        check_secrets(name)
         parents = {str(p) for p in PurePosixPath(key).parents}
         if key in seen | dirs or parents & seen:
             raise ValueError("Конфликт путей")
@@ -102,11 +113,7 @@ def validate(files):
         size += length
         if "\x00" in body or length > LIMIT or size > MAX:
             raise ValueError("Только текст UTF-8 до 256 КиБ на файл, 2 МиБ на проект")
-        if re.search(
-            r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|github_pat_\w{25,}|gh[pousr]_\w{32,}|sk-(?:ant-|proj-)[\w-]{20,}",
-            body,
-        ):
-            raise ValueError("Обнаружен возможный ключ. Удалите секреты из копии.")
+        check_secrets(body)
 
 
 def unpack(raw, github=False):
