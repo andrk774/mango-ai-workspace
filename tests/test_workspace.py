@@ -60,7 +60,7 @@ class Workspace(unittest.TestCase):
         self.file = dict(path="note.txt", text="hello", rev=1)
 
     def test_roles(self):
-        for path in ("", "/export", "/versions/1", "/jobs"):
+        for path in ("", "/export", "/versions/1", "/jobs", "/model-status"):
             self.assertEqual(self.b.get(self.u + path).status_code, 404)
         self.assertEqual(self.b.put(self.u + "/files", json=self.file).status_code, 404)
         for level, status in [("read", 403), ("edit", 200), ("remove", 404)]:
@@ -382,6 +382,19 @@ class Workspace(unittest.TestCase):
             self.assertEqual(
                 (usage["input"], usage["output"], usage["priced"]), (100, 4, 0)
             )
+
+    def test_optional_metrics_survive_history_without_changing_usage(self):
+        metrics=assist.ollama_metrics({'load_duration':2000000,'eval_count':10,'eval_duration':500000000},51)
+        with patch.dict(os.environ, OLLAMA_URL='http://localhost:11434'), patch.object(assist,'ollama',return_value=assist.MeasuredResult(('ok',4,10,None),metrics)):
+            self.ask('ollama').raise_for_status()
+        job=self.a.get(self.u+'/jobs').json()[0]
+        measured=json.loads(job['metrics'])
+        self.assertEqual(measured['decode_tokens_per_second'],20)
+        self.assertEqual(measured['load_ms'],2)
+        self.assertIsNone(measured['ttft_ms'])
+        self.assertEqual(job['answer'],'ok')
+        s.setup()  # Additive table setup is safe to repeat.
+        self.assertEqual(self.a.get(self.u+'/jobs').json()[0]['metrics'],job['metrics'])
 
     def test_confirm_must_be_explicit_and_secrets_are_not_queued(self):
         marker = "ghp_" + "x" * 36

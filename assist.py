@@ -150,7 +150,26 @@ def prompt(path, body, question):
     )
 
 
+class MeasuredResult(tuple):
+    def __new__(cls, values, metrics):
+        result = super().__new__(cls, values)
+        result.metrics = metrics
+        return result
+
+
+def ollama_metrics(data, elapsed_ms):
+    def number(key):
+        value = data.get(key)
+        return value if type(value) is int and 0 <= value < 2**53 else None
+    duration, count, load = number('eval_duration'), number('eval_count'), number('load_duration')
+    return dict(request_ms=max(0, round(elapsed_ms)), ttft_ms=None,
+                load_ms=load/1000000 if load is not None else None,
+                decode_tokens_per_second=count*1000000000/duration if duration and count is not None else None,
+                cold_start='unknown', source='ollama', note='Buffered response; request time is not TTFT.')
+
+
 def ollama(model, path, body, question):
+    import time
     url = os.environ["OLLAMA_URL"].rstrip("/")
     u = urlsplit(url)
     if not (
@@ -183,16 +202,17 @@ def ollama(model, path, body, question):
         ).encode(),
         headers={"Content-Type": "application/json"},
     )
+    started = time.monotonic()
     with urllib.request.build_opener(
         urllib.request.ProxyHandler({}), files.NoRedirect()
     ).open(req, timeout=160) as f:
         data = json.loads(f.read(262145))
-    return (
+    return MeasuredResult((
         data["message"]["content"],
         data.get("prompt_eval_count"),
         data.get("eval_count"),
         None,
-    )
+    ), ollama_metrics(data, (time.monotonic()-started)*1000))
 
 
 def record(c, j, result):
@@ -216,6 +236,9 @@ def record(c, j, result):
         (status, answer, s.now(), j["id"]),
     ).rowcount:
         return
+    metrics = getattr(result, 'metrics', None)
+    if metrics:
+        c.execute('INSERT OR REPLACE INTO job_metrics VALUES(?,?)', (j['id'], json.dumps(metrics, allow_nan=False)))
     c.execute(
         "UPDATE usage SET input=?,output=?,cost=? WHERE id=?", (inc, out, cost, j["id"])
     )

@@ -221,6 +221,14 @@ const codeBlock = (text) =>
   text.match(
     /(?:^|\n)\x60\x60\x60[^\n]*\n([\s\S]*?)\n\x60\x60\x60(?:\s|$)/,
   )?.[1];
+function jobTiming(j) {
+  if (["queued", "running"].includes(j.status)) return `<small>С начала задачи: ${Math.max(0, Math.floor(Date.now()/1000-j.created))} с · первый ответ ещё не получен</small>`;
+  if (!j.metrics) return "";
+  try {
+    const m=JSON.parse(j.metrics), n=(v,s)=>Number.isFinite(v)&&v>=0?`${Math.round(v*10)/10} ${s}`:"не измерено";
+    return `<small>Запрос: ${n(m.request_ms,"мс")} · загрузка: ${n(m.load_ms,"мс")} · decode: ${n(m.decode_tokens_per_second,"ток/с")} · TTFT не измерено (ответ целиком)</small>`;
+  } catch { return ""; }
+}
 function renderJobs() {
   if (!project) return;
   const visible = [...historyRows].reverse();
@@ -252,7 +260,7 @@ function renderJobs() {
     ? messages
         .map(
           (j) =>
-            `<div class="bubble mine multiline"><small>${esc(j.author)} · v${j.rev}</small>${esc(j.prompt)}</div><div class="bubble multiline"><small>${esc(me.names[j.provider])} · ${stamp(j.created)}</small>${esc(j.answer || statusText[j.status])}${stop(j)}${writable() && j.rev === project.rev && codeBlock(j.answer) !== undefined ? btn("proposal", "Сравнить с файлом", "Branch", j.id) : ""}</div>`,
+            `<div class="bubble mine multiline"><small>${esc(j.author)} · v${j.rev}</small>${esc(j.prompt)}</div><div class="bubble multiline"><small>${esc(me.names[j.provider])} · ${stamp(j.created)}</small>${esc(j.answer || statusText[j.status])}${jobTiming(j)}${stop(j)}${writable() && j.rev === project.rev && codeBlock(j.answer) !== undefined ? btn("proposal", "Сравнить с файлом", "Branch", j.id) : ""}</div>`,
         )
         .join("")
     : `<div class="intro">${ico("Spark", "stars")}<h2>Разберём файл?</h2><p>Локальная проверка находит функции, ошибки синтаксиса Python и заметки TODO без отправки кода в сеть.</p></div><div class="suggestions">${quick}${btn("plugins", "Все расширения", "Boxes")}</div>`;
@@ -414,9 +422,11 @@ function usage() {
  <p class="muted">Показаны известные токены и расходы модели в долларах США. Учитываются также попытки, отмены и локальные команды. Электричество и сервер не включены.</p>`,
   );
 }
-function modelInfo() {
+async function modelInfo() {
+  const state = await api(url('/model-status'));
+  const labels = {not_configured:'Не настроена', invalid_configuration:'Проверьте настройки адреса', unavailable:'Сервер не отвечает', not_installed:'Модель не установлена', installed:'Установлена, загрузится при запросе', ready:'Загружена в память'};
   dialog(
-    "Подключение моделей",
+    "Подключение моделей · " + (labels[state.state] || state.state),
     `<p class="muted">Рабочие профили задаёт администратор. Внешние провайдеры могут требовать оплату. Доступ к Claude не нужен для работы с другими моделями.</p>${Object.entries(
       me.names,
     )

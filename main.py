@@ -427,7 +427,7 @@ def jobs(req: Request, pid: str, known: str = ""):
                 return None
         return rows(
             c,
-            "SELECT id,rev,path,kind,prompt,provider,model,status,answer,author,created FROM jobs WHERE project=? ORDER BY rowid DESC LIMIT 40",
+            "SELECT id,rev,path,kind,prompt,provider,model,status,answer,author,created,(SELECT value FROM job_metrics WHERE job_metrics.id=jobs.id) AS metrics FROM jobs WHERE project=? ORDER BY rowid DESC LIMIT 40",
             pid,
         )
 
@@ -444,6 +444,14 @@ def cancel(req: Request, pid: str, jid: str):
             s.error("Уже завершено или нет доступа", 409)
         s.audit(c, pid, user, "Задание отменено")
     return {"ok": True}
+
+
+@app.get(P + "/model-status")
+def model_status(req: Request, pid: str):
+    with s.db() as c:
+        s.role(c, s.user(c, req), pid)
+    from model_status import status
+    return status()
 
 
 class Task(Edit):
