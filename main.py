@@ -157,6 +157,7 @@ def me(req: Request):
             user=name,
             projects=projects,
             providers=providers,
+            recipients={k: assist.recipient(k) for k in providers if k != "local"},
             online=online,
             names=assist.NAMES,
             plugins=assist.PLUGINS,
@@ -412,6 +413,18 @@ def tool(req: Request, pid: str, d: Tool):
     return dict(answer=a, proposal=b)
 
 
+@app.get(P + "/ai-activity")
+def ai_activity(req: Request, pid: str):
+    with s.db(True) as c:
+        s.role(c, s.user(c, req), pid)
+        assist.expire(c)
+        return rows(
+            c,
+            "SELECT id,provider,model,status,created FROM jobs WHERE project=? AND kind='chat' ORDER BY rowid DESC LIMIT 40",
+            pid,
+        )
+
+
 @app.get(P + "/jobs")
 def jobs(req: Request, pid: str, known: str = ""):
     with s.db(True) as c:
@@ -459,6 +472,8 @@ class Task(Edit):
     question: str = Field(min_length=1, max_length=4000)
     provider: str = Field(default="local", max_length=20)
     confirm: bool = Field(default=False, strict=True)
+    model: str | None = Field(default=None, min_length=1, max_length=256)
+    recipient: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 @app.post(P + "/ask")
@@ -490,6 +505,10 @@ def ask(req: Request, pid: str, d: Task):
         files.check_secrets(d.path)
         # The question or terminal command is shared in project history.
         files.check_secrets(d.question)
+        if d.provider not in ("shell", "local"):
+            files.check_secrets(body)
+            if not d.recipient or d.model != model or d.recipient != assist.recipient(d.provider):
+                s.error("Проверьте получателя и модель. Обновите страницу и подтвердите передачу заново.", 409)
         job = assist.enqueue(
             c,
             p,
@@ -500,13 +519,18 @@ def ask(req: Request, pid: str, d: Task):
             d.question,
             model,
         )
+        if d.provider in assist.CLOUD:
+            c.execute(
+                "INSERT INTO job_approvals(id,digest) VALUES(?,?)",
+                (job["id"], assist.approval(job, body)),
+            )
     if job["status"] == "queued":
         return {"id": job["id"], "status": "queued"}
     try:
         result = (
             (assist.local(d.path, body, d.question), None, None, 0)
             if d.provider == "local"
-            else assist.ollama(model, d.path, body, d.question)
+            else assist.ollama(model, d.path, body, d.question, d.recipient)
         )
         with s.db(True) as c:
             s.role(c, s.user(c, req), pid, "edit")

@@ -419,7 +419,8 @@ function usage() {
     "Использование за сутки",
     `<p>${owner() ? `${project.today} из ${me.limit} задач владельца по всем проектам. Облачные запросы · ${project.cloudToday} из ${me.cloudLimit}.` : ""} Обновление в 00:00 UTC.</p>
  ${project.usage.map((u) => `<div class="entry"><h3>${esc(me.names[u.provider] || "Терминал")} · ${esc(u.model)}</h3><p>Задач: ${u.requests} · Вход: ${u.input ?? "—"} · Выход: ${u.output ?? "—"}</p><small>${u.priced ? `По ${u.priced} из ${u.requests} запросов: $${Number(u.cost).toFixed(5)}` : "Стоимость не сообщена"}</small></div>`).join("") || "В этом проекте пока нет задач."}
- <p class="muted">Показаны известные токены и расходы модели в долларах США. Учитываются также попытки, отмены и локальные команды. Электричество и сервер не включены.</p>`,
+ <p class="muted">Показаны известные токены и расходы модели в долларах США. Учитываются также попытки, отмены и локальные команды. Электричество и сервер не включены.</p>
+ ${btn("aiActivity", "Журнал запросов ИИ", "Spark", "", "soft")}`,
   );
 }
 async function modelInfo() {
@@ -442,6 +443,18 @@ async function modelInfo() {
 async function act(a, id) {
   if (a === "menu") return $(".frame").classList.toggle("open");
   if (a === "close") return modal.close();
+  if (a === "aiActivity") {
+    const tick = epoch;
+    const rows = await api(url("/ai-activity"));
+    if (tick !== epoch || !modal.open) return;
+    return dialog(
+      "Журнал запросов ИИ",
+      `<p class="muted">До 40 последних запросов проекта. Тексты файлов, вопросов и ответов в журнал не входят.</p>` +
+        (rows.map((j) => `<div class="entry"><b>${esc(me.names[j.provider])} · ${esc(j.model)}</b>
+          <p>${stamp(j.created)} · ${esc(statusText[j.status] || j.status)}</p>
+          <small>№ ${esc(j.id)}</small></div>`).join("") || "Запросов пока нет."),
+    );
+  }
   $(".frame")?.classList.remove("open");
   if (
     [
@@ -610,17 +623,45 @@ async function task(form, d) {
   const provider = shell ? "shell" : d.provider,
     question = shell ? d.command : d.question;
   if (!question.trim()) throw Error("Введите текст");
-  const proceed =
-    provider === "local" ||
-    confirm(
-      shell
-        ? `Выполнить в одноразовом контейнере без сети?\n${question}\nВывод видят участники проекта.`
-        : `Передать файл ${path} и вопрос в ${me.names[provider]} (${me.providers[provider]})? Участники проекта увидят ответ. Провайдер может учитывать расходы.`,
-    );
-  if (!proceed) return;
-  askPending = true;
   const tick = epoch;
   const data = { provider, question, path, rev: project.rev, confirm: true };
+  if (shell && !confirm(`Выполнить в одноразовом контейнере без сети?\n${question}\nВывод видят участники проекта.`))
+    return;
+  if (!shell && provider !== "local") {
+    data.model = me.providers[provider];
+    data.recipient = me.recipients?.[provider];
+    if (!data.model || !data.recipient)
+      throw Error("Обновите страницу и выберите доступную модель");
+    return dialog(
+      "Передать файл и вопрос?",
+      `<div class="entry"><small>Получатель</small><b>${esc(data.recipient)} · ${esc(me.names[provider])}</b>
+        <small>Модель</small><b>${esc(data.model)}</b></div>
+      <div class="entry"><small>Файл целиком · версия ${data.rev}</small><b>${esc(data.path)}</b>
+        <details><summary>Показать содержимое</summary><pre>${esc(project.files[data.path])}</pre></details></div>
+      <div class="entry"><small>Ваш вопрос</small><p class="multiline">${esc(question)}</p></div>
+      <p class="warn">Участники проекта увидят вопрос и ответ. Получатель может сохранить данные и списать плату.</p>
+      ${btn("close", "Отмена", "", "", "soft")}`,
+      "Передать один раз",
+      async () => {
+        if (tick !== epoch || path !== data.path || project?.rev !== data.rev ||
+            !form.isConnected || dirty() || form.elements.question.value !== data.question ||
+            form.elements.provider.value !== provider || me.providers[provider] !== data.model ||
+            me.recipients[provider] !== data.recipient)
+          throw Error("Выбор изменился. Закройте окно и проверьте запрос заново.");
+        modal.close();
+        try {
+          await sendTask(form, data, tick);
+        } catch (err) {
+          notice(err.message);
+        }
+      },
+    );
+  }
+  return sendTask(form, data, tick);
+}
+async function sendTask(form, data, tick) {
+  if (askPending || active()) throw Error("Дождитесь завершения задания");
+  askPending = true;
   try {
     const op = api(url("/ask"), data);
     const poll = setInterval(() => {
@@ -632,7 +673,8 @@ async function task(form, d) {
       clearInterval(poll);
     }
     if (tick !== epoch) return;
-    form.querySelector("input,textarea").value = "";
+    const input = form.querySelector("input,textarea");
+    if (input.value === data.question) input.value = "";
   } finally {
     askPending = false;
     if (tick === epoch) {

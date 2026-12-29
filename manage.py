@@ -115,6 +115,8 @@ def auto_backup():
 
 
 def take(providers):
+    from fastapi import HTTPException
+
     with s.db(True) as c:
         assist.expire(c)
         c.execute(
@@ -126,7 +128,16 @@ def take(providers):
         ).fetchone()
         if not job:
             return
-        p = s.role(c, job["author"], job["project"], "edit", job["rev"])
+        def reject(reason):
+            c.execute(
+                "UPDATE jobs SET status='failed',answer=?,updated=? WHERE id=?",
+                (reason, s.now(), job["id"]),
+            )
+
+        try:
+            p = s.role(c, job["author"], job["project"], "edit", job["rev"])
+        except HTTPException:
+            return reject("Доступ или версия изменились. Задание остановлено.")
         provider = job["provider"]
         # A job may have been queued by an older version before this upgrade.
         if files.SECRET.search(job["prompt"]) or files.SECRET.search(job["path"]):
@@ -135,6 +146,8 @@ def take(providers):
                 ("Обнаружен возможный ключ.", s.now(), job["id"]),
             )
             return
+        if (provider == "shell") != (job["kind"] == "shell"):
+            return reject("Тип задания изменился")
         if provider != "shell":
             # Recheck at handoff, before loading the project or sharing any file.
             reason = None
@@ -146,15 +159,24 @@ def take(providers):
                 or int(os.getenv("DAILY_TASKS", "100")) <= 0
             ):
                 reason = "Облачные запросы отключены"
-            elif providers.get(provider) != job["model"]:
+            elif not job["model"] or providers.get(provider) != job["model"]:
                 reason = "Настройки модели изменены"
             if reason:
-                c.execute(
-                    "UPDATE jobs SET status='failed',answer=?,updated=? WHERE id=?",
-                    (reason, s.now(), job["id"]),
-                )
-                return
+                return reject(reason)
+            approval = c.execute(
+                "SELECT digest FROM job_approvals WHERE id=?", (job["id"],)
+            ).fetchone()
+            if not approval:
+                return reject("Нужно заново подтвердить передачу файла.")
         data = s.read(c, p["id"], p["rev"])
+        if provider != "shell":
+            body = data.get(job["path"])
+            if (
+                body is None or len(body) > 30000 or files.SECRET.search(body)
+                or approval["digest"] != assist.approval(job, body)
+            ):
+                return reject("Файл или задание изменились. Подтвердите запрос заново.")
+            c.execute("DELETE FROM job_approvals WHERE id=?", (job["id"],))
         lease = s.token()
         c.execute(
             "UPDATE jobs SET status='running',updated=?,lease=? WHERE id=?",
@@ -164,6 +186,7 @@ def take(providers):
             id=job["id"],
             lease=lease,
             provider=job["provider"],
+            model=job["model"],
             payload=dict(files=data, command=job["prompt"])
             if job["provider"] == "shell"
             else assist.prompt(job["path"], data[job["path"]], job["prompt"]),

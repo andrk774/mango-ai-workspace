@@ -200,6 +200,12 @@ def build(name, key, cfg):
 
 def execute(job, cfg):
     key = job["provider"]
+    # No implicit default or fallback if the selected model changed after handoff.
+    if key != "shell" and (
+        key not in CLI or not job.get("model") or job["model"] != cfg.get(key)
+    ):
+        raise ValueError("Требуется повторное подтверждение модели")
+    cfg = {} if key == "shell" else {key: job["model"]}
     name = "maw-" + secrets.token_hex(12)
     payload = job["payload"]
     raw = (

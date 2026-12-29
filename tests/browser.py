@@ -119,6 +119,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     snap("terminal")
                 act("usage")
                 page.wait_for_selector('dialog:has-text("Облачные запросы")')
+                act("aiActivity")
+                page.wait_for_selector('dialog .entry:has-text("Завершено")')
+                assert "Какие функции" not in page.locator("dialog").inner_text()
                 act("close")
                 text = page.input_value("#code").replace("Привет", "Здравствуй")
                 page.fill("#code", text)
@@ -161,6 +164,35 @@ with tempfile.TemporaryDirectory() as tmp:
                 act("tab", "chat")
                 page.wait_for_selector("#ask:visible")
                 snap("mobile-chat")
+                # Browser-only profile. No worker, model, credentials or remote requests.
+                requests = []
+
+                def stale(route):
+                    requests.append(route.request.post_data_json)
+                    route.fulfill(status=409, json={"detail": "Модель изменилась"})
+
+                page.route("**/ask", stale)
+                page.evaluate("""() => {
+                    me.providers.claude = 'demo-model';
+                    me.recipients.claude = 'Anthropic';
+                    document.querySelector('#ask select').add(new Option('Claude Code', 'claude'));
+                }""")
+                page.select_option("#ask select", "claude")
+                question = "Проверь <выбор>\nбез изменений"
+                page.fill("#ask textarea", question)
+                page.click("#ask button")
+                page.click("dialog summary")
+                preview = page.locator("#modal").inner_text()
+                for value in ("Anthropic", "demo-model", "main.py", "версия 1", "greet", question):
+                    assert value in preview, value
+                act("close")
+                assert not requests
+                page.click("#ask button")
+                submit()
+                page.wait_for_selector('#notice:has-text("Модель изменилась")')
+                assert requests == [dict(provider="claude", question=question, path="main.py",
+                                         rev=1, confirm=True, model="demo-model", recipient="Anthropic")]
+                assert page.input_value("#ask textarea") == question
                 act("menu")
                 act("logout")
                 page.wait_for_selector("#login")
