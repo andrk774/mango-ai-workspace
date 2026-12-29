@@ -9,6 +9,7 @@ import json
 import time
 import secrets
 import math
+import privacy
 from pathlib import Path
 
 PYTHON = (
@@ -205,6 +206,8 @@ def execute(job, cfg):
         key not in CLI or not job.get("model") or job["model"] != cfg.get(key)
     ):
         raise ValueError("Требуется повторное подтверждение модели")
+    if key != "shell":
+        privacy.check_dispatch(job)
     cfg = {} if key == "shell" else {key: job["model"]}
     name = "maw-" + secrets.token_hex(12)
     payload = job["payload"]

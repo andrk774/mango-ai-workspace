@@ -15,7 +15,8 @@ root = Path(__file__).resolve().parents[1]
 shots = Path(os.getenv("SHOTS", root / "var/shots"))
 shots.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory() as tmp:
-    env = dict(WORKSPACE_HOME=tmp, PATH=os.environ["PATH"], PYTHONUNBUFFERED="1")
+    env = dict(WORKSPACE_HOME=tmp, PATH=os.environ["PATH"], PYTHONUNBUFFERED="1",
+               CLOUD_USERS="maria", PYTHONDONTWRITEBYTECODE="1")
 
     def worker_once():
         subprocess.run(
@@ -185,7 +186,11 @@ with tempfile.TemporaryDirectory() as tmp:
                 act("tab", "chat")
                 page.wait_for_selector("#ask:visible")
                 snap("mobile-chat")
-                # Browser-only profile. No worker, model, credentials or remote requests.
+                # A test heartbeat enables a real local preview. No model dispatch.
+                subprocess.run(
+                    [sys.executable, "manage.py", "take"], env=env, cwd=root,
+                    input='{"claude":"demo-model"}', text=True, check=True,
+                )
                 requests = []
 
                 def stale(route):
@@ -199,21 +204,34 @@ with tempfile.TemporaryDirectory() as tmp:
                     document.querySelector('#ask select').add(new Option('Claude Code', 'claude'));
                 }""")
                 page.select_option("#ask select", "claude")
-                question = "Проверь <выбор>\nбез изменений"
+                question = "Проверь <выбор>\nanna@example.org"
                 page.fill("#ask textarea", question)
                 page.click("#ask button")
                 page.click("dialog summary")
                 preview = page.locator("#modal").inner_text()
-                for value in ("Anthropic", "demo-model", "main.py", "версия 1", "greet", question):
+                for value in ("Anthropic", "demo-model", "main.py", "версия 1", "greet", "[email]"):
                     assert value in preview, value
+                assert "anna@example.org" not in preview
+                page.uncheck("#maskContacts")
+                assert question in page.locator("#sendQuestion").text_content()
                 act("close")
                 assert not requests
                 page.click("#ask button")
                 submit()
                 page.wait_for_selector('#notice:has-text("Модель изменилась")')
+                assert len(requests) == 1 and len(requests[0].pop("preview_digest")) == 64
                 assert requests == [dict(provider="claude", question=question, path="main.py",
-                                         rev=1, confirm=True, model="demo-model", recipient="Anthropic")]
+                                         rev=1, confirm=True, model="demo-model", recipient="Anthropic",
+                                         mask_contacts=True)]
                 assert page.input_value("#ask textarea") == question
+                act("tab", "source")
+                act("add")
+                page.fill("#dialogForm [name=name]", "Конфиденциально/отчёт.txt")
+                submit()
+                act("tab", "chat")
+                page.wait_for_selector('#ask:has-text("только локальный анализ")')
+                assert page.locator("#ask option").all_text_contents() == ["Локальный анализ"]
+                assert len(requests) == 1
                 act("menu")
                 act("logout")
                 page.wait_for_selector("#login")

@@ -27,6 +27,7 @@ import assist  # noqa: E402
 import worker  # noqa: E402
 import identity  # noqa: E402
 import manage  # noqa: E402
+import privacy  # noqa: E402
 import bridge  # noqa: E402
 
 
@@ -103,6 +104,12 @@ class Workspace(unittest.TestCase):
             400,
         )
 
+    def reviewed(self, client, url, task, masked=True):
+        preview = client.post(url + "/ask-preview", json=dict(task, confirm=False))
+        preview.raise_for_status()
+        key = "masked_digest" if masked else "original_digest"
+        return dict(task, mask_contacts=masked, preview_digest=preview.json()[key])
+
     def test_two_customers_same_filename_model_uses_only_selected_context(self):
         other = "/api/projects/" + self.b.post(
             "/api/projects", json={"title": "Остров"}
@@ -137,8 +144,9 @@ class Workspace(unittest.TestCase):
                     path="profile.txt", rev=2, question="Покажи профиль", confirm=True,
                 )
                 self.assertEqual(client.post(denied + "/ask", json=task).status_code, 404)
+                self.assertEqual(client.post(denied + "/ask-preview", json=task).status_code, 404)
                 self.assertEqual(client.get(denied + "/jobs").status_code, 404)
-                result = client.post(url + "/ask", json=task)
+                result = client.post(url + "/ask", json=self.reviewed(client, url, task, False))
                 result.raise_for_status()
                 self.assertEqual(result.json()["answer"], profile)
                 self.assertNotIn(unrelated, client.get(url + "/jobs").text)
@@ -197,10 +205,10 @@ class Workspace(unittest.TestCase):
             patch("urllib.request.build_opener") as opener,
         ):
             opener.return_value.open.side_effect = replace_before_answer
-            late = self.a.post(self.u + "/ask", json=task)
+            late = self.a.post(self.u + "/ask", json=self.reviewed(self.a, self.u, task, False))
             self.assertEqual(late.status_code, 409)
             self.assertNotIn(private, late.text)
-            fresh = self.a.post(self.u + "/ask", json=dict(task, rev=3))
+            fresh = self.a.post(self.u + "/ask", json=self.reviewed(self.a, self.u, dict(task, rev=3), False))
             self.assertEqual(fresh.json()["answer"], current)
         self.assertEqual(seen, [private, current])
         rows = self.a.get(self.u + "/jobs").json()
@@ -641,6 +649,111 @@ class Workspace(unittest.TestCase):
             self.assertEqual(self.a.get(self.u + "/jobs").json(), [])
             os.environ["OLLAMA_URL"] = "http://user:private@server"
             self.assertNotIn("ollama", self.a.get("/api/me").json()["recipients"])
+
+    def test_masked_model_fields_and_review_gate(self):
+        contacts = ("user@example.org", "+7 (999) 555-01-02", "@recipient", "t.me/private_name")
+        path = "reports/" + contacts[0] + ".txt"
+        body = f"Наш номер {contacts[1]}, профиль {contacts[3]}."
+        self.a.put(self.u + "/files", json=dict(path=path, text=body, rev=1)).raise_for_status()
+        cfg = {"claude": "demo"}
+        task = dict(
+            path=path, rev=2, question="Сводка для " + contacts[2], provider="claude",
+            recipient="Anthropic", model="demo", confirm=True,
+        )
+        manage.take(cfg)
+        with patch.dict(os.environ, CLOUD_USERS="anna", OLLAMA_URL="http://localhost:11434",
+                        OLLAMA_MODEL="demo"), patch("urllib.request.build_opener") as opener:
+            reviewed = self.reviewed(self.a, self.u, task)
+            preview = self.a.post(self.u + "/ask-preview", json=task).json()
+            self.assertTrue(preview["changed"])
+            self.assertNotEqual(preview["masked_digest"], preview["original_digest"])
+            for value in contacts:
+                self.assertNotIn(value, str(preview))
+            for modified in (
+                task, dict(reviewed, question="Сводка для @someone"),
+                dict(reviewed, mask_contacts=False), dict(reviewed, preview_digest=None),
+            ):
+                self.assertEqual(self.a.post(self.u + "/ask", json=modified).status_code, 409)
+            self.assertEqual(self.a.get(self.u).json()["today"], 0)
+            self.a.post(self.u + "/ask", json=reviewed).raise_for_status()
+            job = manage.take(cfg)
+            privacy.check_dispatch(job)
+            self.assertEqual(job["payload"], assist.prompt(preview["path"], preview["body"], preview["question"]))
+            for value in contacts:
+                self.assertNotIn(value, str(job))
+            self.assertEqual(self.a.get(self.u + "/jobs").json()[0]["prompt"], preview["question"])
+            self.assertTrue(manage.finish(dict(job, result=["result", 1, 2, None])))
+            with patch.object(worker.subprocess, "Popen") as launch:
+                for changed in (dict(job, mask_contacts=False), dict(job, payload=job["payload"]+" ")):
+                    with self.assertRaises(ValueError):
+                        worker.execute(changed, cfg)
+                leaked = dict(job, payload=assist.prompt(path, body, task["question"]))
+                leaked["delivery_digest"] = privacy.dispatch_digest(leaked)
+                with self.assertRaises(ValueError):
+                    worker.execute(leaked, cfg)
+                launch.assert_not_called()
+            opener.assert_not_called()
+            task.update(provider="ollama", recipient=os.environ["OLLAMA_URL"])
+            opener.return_value.open.return_value = io.BytesIO(b'{"message":{"content":"ok"}}')
+            self.a.post(self.u + "/ask", json=self.reviewed(self.a, self.u, task)).raise_for_status()
+            request = opener.return_value.open.call_args.args[0]
+            outgoing = json.loads(request.data)["messages"][1]["content"]
+            self.assertEqual(outgoing, assist.context(preview["path"], preview["body"], preview["question"]))
+
+    def test_masked_approval_still_binds_original_and_old_queue_stops(self):
+        cfg = {"claude": "demo"}
+        path = "profile.txt"
+        task = dict(path=path, rev=2, question="Сводка", provider="claude",
+                    recipient="Anthropic", model="demo", confirm=True)
+        manage.take(cfg)
+        self.a.put(self.u + "/files", json=dict(path=path, text="a@example.org", rev=1)).raise_for_status()
+        with patch.dict(os.environ, CLOUD_USERS="anna"):
+            reviewed = self.reviewed(self.a, self.u, task)
+            self.a.post(self.u + "/ask", json=reviewed).raise_for_status()
+            # The new text has the same redacted form. The approved source still changed.
+            with patch.object(s, "read", return_value={path: "b@example.org"}):
+                self.assertIsNone(manage.take(cfg))
+            self.a.post(self.u + "/ask", json=reviewed).raise_for_status()
+            with s.db(True) as c:
+                job = c.execute("SELECT * FROM jobs WHERE status='queued'").fetchone()
+                digest = assist.approval(job, "a@example.org")
+                c.execute("UPDATE job_approvals SET digest=? WHERE id=?", (digest, job["id"]))
+            self.assertIsNone(manage.take(cfg))
+
+    def test_local_only_paths_and_queue_recheck(self):
+        cfg = {"claude": "demo"}
+        manage.take(cfg)
+        path = "docs/Конфиденциально/заявка.md"
+        self.a.put(self.u + "/files", json=dict(path=path, text="текст", rev=1)).raise_for_status()
+        self.assertIn(path, self.a.get(self.u).json()["local_only"])
+        self.assertTrue(privacy.local_only("report.CONFIDENTIAL.md"))
+        self.assertFalse(privacy.local_only("reports/notconfidential.py"))
+        with (
+            patch.dict(os.environ, CLOUD_USERS="anna", OLLAMA_URL="http://localhost:11434",
+                       OLLAMA_MODEL="demo"), patch("urllib.request.build_opener") as opener,
+            patch.object(worker.subprocess, "Popen") as launch,
+        ):
+            for provider, recipient in (("ollama", os.environ["OLLAMA_URL"]), ("claude", "Anthropic")):
+                task = dict(path=path, rev=2, question="Сводка", provider=provider,
+                            recipient=recipient, model="demo", confirm=True)
+                for endpoint in ("/ask-preview", "/ask"):
+                    self.assertEqual(self.a.post(self.u + endpoint, json=task).status_code, 403)
+            self.assertEqual(self.a.get(self.u + "/jobs").json(), [])
+            self.assertEqual(self.a.get(self.u).json()["today"], 0)
+            task.update(path="main.py")
+            self.a.post(self.u + "/ask", json=self.reviewed(self.a, self.u, task)).raise_for_status()
+            with patch.dict(os.environ, WORKSPACE_LOCAL_ONLY_PATHS="reports;main.py"):
+                self.assertIsNone(manage.take(cfg))
+            self.a.post(self.u + "/ask", json=self.reviewed(self.a, self.u, task)).raise_for_status()
+            job = manage.take(cfg)
+            with patch.dict(os.environ, WORKSPACE_LOCAL_ONLY_PATHS="main.py"):
+                with self.assertRaises(ValueError):
+                    worker.execute(job, cfg)
+            manage.finish(dict(job, error="blocked"))
+            local = dict(path=path, rev=2, question="Сводка", provider="local")
+            self.a.post(self.u + "/ask", json=local).raise_for_status()
+            opener.assert_not_called()
+            launch.assert_not_called()
 
     def test_cloud_consent_is_specific_and_required_for_legacy_jobs(self):
         cfg = {"claude": "chosen"}

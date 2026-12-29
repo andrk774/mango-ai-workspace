@@ -7,6 +7,7 @@ import os
 import urllib.request
 from urllib.parse import urlsplit
 import files
+import privacy
 import store as s
 
 PLUGINS = {
@@ -182,13 +183,33 @@ def prompt(path, body, question):
     return POLICY + "\n" + context(path, body, question)
 
 
-def approval(job, body):
+def transfer_preview(user, pid, task, body):
+    original = task.path, body, task.question
+    redacted = privacy.transmitted(*original, True)
+    # The two choices have separate digests. A change of text, model or target
+    # requires a fresh review, even if a replacement hides the changed text.
+    base = [user, pid, task.rev, task.provider, task.recipient, task.model, prompt(*original)]
+    return dict(
+        path=redacted[0], body=redacted[1], question=redacted[2],
+        changed=original != redacted,
+        masked_digest=s.digest(json.dumps(base + [True, prompt(*redacted)])),
+        original_digest=s.digest(json.dumps(base + [False])),
+    )
+
+
+def approval(job, body, mask_contacts=None):
     # An approval is valid for this dispatch only, including the exact saved file.
     fields = ("id", "author", "project", "rev", "provider", "model", "kind")
-    return s.digest(json.dumps([
+    values = [
         *(job[k] for k in fields), recipient(job["provider"]),
         prompt(job["path"], body, job["prompt"]),
-    ]))
+    ]
+    if mask_contacts is None:
+        return s.digest(json.dumps(values))
+    payload = privacy.transmitted(job["path"], body, job["prompt"], mask_contacts)
+    return ("masked:" if mask_contacts else "original:") + s.digest(
+        json.dumps(values + [mask_contacts, prompt(*payload)])
+    )
 
 
 class MeasuredResult(tuple):
@@ -211,6 +232,8 @@ def ollama_metrics(data, elapsed_ms):
 
 def ollama(model, path, body, question, approved_origin):
     import time
+    if privacy.local_only(path):
+        raise ValueError("Доступен только локальный анализ")
     url = recipient("ollama")
     if not url or url != approved_origin or model != os.getenv("OLLAMA_MODEL", "qwen2.5-coder:0.5b"):
         raise ValueError("Параметры модели изменились")

@@ -14,6 +14,7 @@ import shutil
 from pathlib import Path
 import store as s
 import assist
+import privacy
 import files
 
 
@@ -150,6 +151,8 @@ def take(providers):
             return reject("Тип задания изменился")
         if provider != "shell":
             # Recheck at handoff, before loading the project or sharing any file.
+            if privacy.local_only(job["path"]):
+                return reject("Для этого файла доступен только локальный анализ.")
             reason = None
             if (
                 provider not in assist.CLOUD
@@ -171,26 +174,37 @@ def take(providers):
         data = s.read(c, p["id"], p["rev"])
         if provider != "shell":
             body = data.get(job["path"])
+            digest = approval["digest"]
+            mask = {"masked": True, "original": False}.get(digest.partition(":")[0])
             if (
                 body is None or len(body) > 30000 or files.SECRET.search(body)
-                or approval["digest"] != assist.approval(job, body)
+                or digest != assist.approval(job, body, mask)
             ):
                 return reject("Файл или задание изменились. Подтвердите запрос заново.")
+            fields = privacy.transmitted(job["path"], body, job["prompt"], mask)
+            if privacy.local_only(fields[0]) or (
+                mask is None and fields != privacy.transmitted(*fields, True)
+            ):
+                return reject("Проверьте конфиденциальность и подтвердите запрос заново.")
             c.execute("DELETE FROM job_approvals WHERE id=?", (job["id"],))
         lease = s.token()
         c.execute(
             "UPDATE jobs SET status='running',updated=?,lease=? WHERE id=?",
             (s.now(), lease, job["id"]),
         )
-        return dict(
+        dispatch = dict(
             id=job["id"],
             lease=lease,
             provider=job["provider"],
             model=job["model"],
             payload=dict(files=data, command=job["prompt"])
             if job["provider"] == "shell"
-            else assist.prompt(job["path"], data[job["path"]], job["prompt"]),
+            else assist.prompt(*fields),
         )
+        if provider != "shell":
+            dispatch["mask_contacts"] = bool(mask)
+            dispatch["delivery_digest"] = privacy.dispatch_digest(dispatch)
+        return dispatch
 
 
 def finish(report):

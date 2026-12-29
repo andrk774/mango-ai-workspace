@@ -161,13 +161,16 @@ function term() {
  ${writable() && me.online ? `<form class="row" id="run"><b>❯</b><input name="command" aria-label="Команда" placeholder="python main.py" maxlength="4000" required autocomplete="off"><button title="Выполнить">${ico("Play")}</button></form>` : ""}</section>`;
 }
 function assistant() {
+  const offline = project.local_only?.includes(path);
   return `<section class="card ai"><div class="top spread"><div class="row"><div class="symbol">${ico("Spark")}</div><div><h2>Помощник</h2><small>Контекст одного файла</small></div></div>${mini("models", "Подключение моделей", "SlidersHorizontal")}</div><div class="body" id="chat"></div>
  ${
    writable()
-     ? `<form class="ask stack" id="ask"><div class="context">${ico("File")}<span class="cut">${esc(path)} · v${project.rev}</span></div><textarea name="question" maxlength="4000" placeholder="Задайте вопрос о файле…" aria-label="Вопрос" required></textarea><div class="spread"><select name="provider" aria-label="Модель">${Object.keys(
+     ? `<form class="ask stack" id="ask"><div class="context">${ico("File")}<span class="cut">${esc(path)} · v${project.rev}</span></div>
+       ${offline ? '<small class="warn">Конфиденциально · только локальный анализ</small>' : ""}
+       <textarea name="question" maxlength="4000" placeholder="Задайте вопрос о файле…" aria-label="Вопрос" required></textarea><div class="spread"><select name="provider" aria-label="Модель">${Object.keys(
          me.providers,
        )
-         .filter((k) => owner() || ["local", "ollama"].includes(k))
+         .filter((k) => offline ? k === "local" : owner() || ["local", "ollama"].includes(k))
          .map(
            (k) =>
              `<option value="${k}" ${selected === k ? "selected" : ""}>${esc(me.names[k])}</option>`,
@@ -526,7 +529,7 @@ async function act(a, id) {
   if (a === "add")
     return dialog(
       "Создать файл",
-      '<label>Путь внутри копии<input required name="name" maxlength="240" placeholder="src/example.py"></label>',
+      '<label>Путь внутри копии<input required name="name" maxlength="240" placeholder="src/example.py"></label><small>Для локального анализа без отправки модели поместите файл в папку «Конфиденциально», например Конфиденциально/отчёт.txt.</small>',
       "Создать",
       (d) => {
         if (Object.hasOwn(project.files, d.name))
@@ -649,21 +652,26 @@ async function task(form, d) {
     data.recipient = me.recipients?.[provider];
     if (!data.model || !data.recipient)
       throw Error("Обновите страницу и выберите доступную модель");
-    return dialog(
+    const current = () => tick === epoch && path === data.path && project?.rev === data.rev &&
+      form.isConnected && !dirty() && form.elements.question.value === data.question &&
+      form.elements.provider.value === provider && me.providers[provider] === data.model &&
+      me.recipients[provider] === data.recipient;
+    const preview = await api(url("/ask-preview"), { ...data, confirm: false });
+    if (!current() || modal.open) return;
+    dialog(
       "Передать файл и вопрос?",
       `<div class="entry"><small>Получатель</small><b>${esc(data.recipient)} · ${esc(me.names[provider])}</b>
         <small>Модель</small><b>${esc(data.model)}</b></div>
-      <div class="entry"><small>Файл целиком · версия ${data.rev}</small><b>${esc(data.path)}</b>
-        <details><summary>Показать содержимое</summary><pre>${esc(project.files[data.path])}</pre></details></div>
-      <div class="entry"><small>Ваш вопрос</small><p class="multiline">${esc(question)}</p></div>
-      <p class="warn">Участники проекта увидят вопрос и ответ. Получатель может сохранить данные и списать плату.</p>
+      <label class="row"><input type="checkbox" id="maskContacts" checked>Скрыть контакты перед отправкой</label>
+      <small id="maskStatus" role="status"></small>
+      <div class="entry"><small>Файл целиком · версия ${data.rev}</small><b id="sendPath"></b>
+        <details><summary>Показать содержимое</summary><pre id="sendBody"></pre></details></div>
+      <div class="entry"><small>Ваш вопрос</small><p id="sendQuestion" class="multiline"></p></div>
+      <p class="warn">Проверьте текст вручную. Участники проекта видят файл, вопрос и ответ. Получатель может сохранить отправленные данные и списать плату.</p>
       ${btn("close", "Отмена", "", "", "soft")}`,
       "Передать один раз",
       async () => {
-        if (tick !== epoch || path !== data.path || project?.rev !== data.rev ||
-            !form.isConnected || dirty() || form.elements.question.value !== data.question ||
-            form.elements.provider.value !== provider || me.providers[provider] !== data.model ||
-            me.recipients[provider] !== data.recipient)
+        if (!current() || $("#maskContacts").checked !== data.mask_contacts)
           throw Error("Выбор изменился. Закройте окно и проверьте запрос заново.");
         modal.close();
         try {
@@ -673,6 +681,22 @@ async function task(form, d) {
         }
       },
     );
+    const toggle = $("#maskContacts");
+    const showDelivery = () => {
+      const hide = toggle.checked;
+      data.mask_contacts = hide;
+      data.preview_digest = hide ? preview.masked_digest : preview.original_digest;
+      $("#sendPath").textContent = hide ? preview.path : data.path;
+      $("#sendBody").textContent = hide ? preview.body : project.files[data.path];
+      $("#sendQuestion").textContent = hide ? preview.question : data.question;
+      $("#maskStatus").textContent = !hide
+        ? "Модель получит исходный текст вместе с контактами."
+        : preview.changed ? "В показанной копии скрыты найденные контакты. Исходник сохранён."
+        : "Почта, телефоны и имена в соцсетях не распознаны. Возможны пропуски.";
+    };
+    toggle.addEventListener("change", showDelivery);
+    showDelivery();
+    return;
   }
   return sendTask(form, data, tick);
 }

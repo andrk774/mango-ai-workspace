@@ -16,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 import store as s
 import files
 import assist
+import privacy
 import identity
 
 BASE = Path(__file__).parent
@@ -219,9 +220,11 @@ def project(req: Request, pid: str):
     with s.db() as c:
         p = s.role(c, s.user(c, req), pid)
         start = s.now() // 86400 * 86400
+        data = s.read(c, pid, p["rev"])
         return dict(
             **dict(p),
-            files=s.read(c, pid, p["rev"]),
+            files=data,
+            local_only=[key for key in data if privacy.local_only(key)],
             versions=rows(
                 c,
                 "SELECT rev,ts,author,note FROM versions WHERE project=? ORDER BY rev DESC",
@@ -480,6 +483,38 @@ class Task(Edit):
     confirm: bool = Field(default=False, strict=True)
     model: str | None = Field(default=None, min_length=1, max_length=256)
     recipient: str | None = Field(default=None, min_length=1, max_length=512)
+    mask_contacts: bool | None = Field(default=None, strict=True)
+    preview_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+def network_request(c, user, p, d, model):
+    if privacy.local_only(d.path):
+        s.error("Конфиденциальный файл. Выберите локальный анализ.", 403)
+    body = s.read(c, p["id"], d.rev).get(d.path)
+    if body is None:
+        s.error("Файл отсутствует", 404)
+    if len(body) > 30000:
+        s.error("Выберите файл до 30 000 символов")
+    for field in (d.path, body, d.question):
+        files.check_secrets(field)
+    if not d.recipient or d.model != model or d.recipient != assist.recipient(d.provider):
+        s.error("Проверьте получателя и модель. Обновите страницу и подтвердите передачу заново.", 409)
+    return body, assist.transfer_preview(user, p["id"], d, body)
+
+
+@app.post(P + "/ask-preview")
+def ask_preview(req: Request, pid: str, d: Task):
+    # Read-only. No job, reservation, worker call or model request on preview.
+    with s.db() as c:
+        user = s.user(c, req)
+        p = s.role(c, user, pid, "edit", d.rev)
+        if d.provider in assist.CLOUD and p["role"] != "owner":
+            s.error("Облачные запросы доступны только владельцу", 403)
+        providers, _ = assist.providers(c, user)
+        if d.provider not in (*assist.CLOUD, "ollama") or d.provider not in providers:
+            s.error("Провайдер не настроен", 503)
+        _, preview = network_request(c, user, p, d, providers[d.provider])
+        return preview
 
 
 @app.post(P + "/ask")
@@ -502,19 +537,23 @@ def ask(req: Request, pid: str, d: Task):
             model = providers[d.provider]
             if d.provider != "local" and not d.confirm:
                 s.error("Подтвердите передачу выбранного файла", 403)
-        body = s.read(c, pid, d.rev).get(d.path)
-        if body is None:
-            s.error("Файл отсутствует", 404)
-        if d.provider not in ("shell", "local") and len(body) > 30000:
-            s.error("Выберите файл до 30 000 символов")
-        # Older revisions predate checks on filenames.
-        files.check_secrets(d.path)
-        # The question or terminal command is shared in project history.
-        files.check_secrets(d.question)
-        if d.provider not in ("shell", "local"):
-            files.check_secrets(body)
-            if not d.recipient or d.model != model or d.recipient != assist.recipient(d.provider):
-                s.error("Проверьте получателя и модель. Обновите страницу и подтвердите передачу заново.", 409)
+        question = d.question
+        if d.provider in ("shell", "local"):
+            body = s.read(c, pid, d.rev).get(d.path)
+            if body is None:
+                s.error("Файл отсутствует", 404)
+            files.check_secrets(d.path)
+            files.check_secrets(question)
+        else:
+            body, preview = network_request(c, user, p, d, model)
+            # Old clients can still send files without recognised contacts.
+            if d.mask_contacts is None:
+                if preview["changed"] or d.preview_digest is not None:
+                    s.error("Обновите страницу и проверьте контактные данные.", 409)
+            elif d.preview_digest != preview["masked_digest" if d.mask_contacts else "original_digest"]:
+                s.error("Предпросмотр устарел. Проверьте запрос заново.", 409)
+            outbound = privacy.transmitted(d.path, body, question, d.mask_contacts)
+            question = outbound[2]
         job = assist.enqueue(
             c,
             p,
@@ -522,13 +561,13 @@ def ask(req: Request, pid: str, d: Task):
             "shell" if d.provider == "shell" else "chat",
             d.provider,
             d.path,
-            d.question,
+            question,
             model,
         )
         if d.provider in assist.CLOUD:
             c.execute(
                 "INSERT INTO job_approvals(id,digest) VALUES(?,?)",
-                (job["id"], assist.approval(job, body)),
+                (job["id"], assist.approval(job, body, d.mask_contacts)),
             )
     if job["status"] == "queued":
         return {"id": job["id"], "status": "queued"}
@@ -536,7 +575,7 @@ def ask(req: Request, pid: str, d: Task):
         result = (
             (assist.local(d.path, body, d.question), None, None, 0)
             if d.provider == "local"
-            else assist.ollama(model, d.path, body, d.question, d.recipient)
+            else assist.ollama(model, *outbound, d.recipient)
         )
         with s.db(True) as c:
             s.role(c, s.user(c, req), pid, "edit", d.rev)
