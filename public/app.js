@@ -87,11 +87,13 @@ async function api(u, data, method = data === undefined ? "GET" : "POST") {
       signIn();
       throw Error("Сеанс завершён");
     }
-    if (r.status === 404 && project && u.split("?")[0] === url("/jobs")) {
-      modal.close();
-      project = null;
-      historyRows = [];
-      app.replaceChildren();
+    const endpoint = u.split("?")[0];
+    if (r.status === 404 && project && (
+      endpoint === url() || endpoint === url("/jobs") ||
+      (endpoint.startsWith(url("/")) && val.detail === "Проект недоступен")
+    )) {
+      clearProjectView();
+      me.projects = [];
       await reload(null);
       throw Error("Доступ к проекту закрыт");
     }
@@ -106,14 +108,23 @@ function dialog(title, html, submit = "", fn = null, wide = false) {
   if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
 }
-function signIn() {
-  epoch++;
+function clearProjectView() {
   clearInterval(watch);
-  me = project = null;
+  project = path = toolResult = null;
+  tab = "source";
+  selected = "local";
   historyRows = [];
   modalAction = null;
   modal.close();
   modal.replaceChildren();
+  app.replaceChildren();
+  $("#notice").replaceChildren();
+  $("#notice").hidden = true;
+}
+function signIn() {
+  epoch++;
+  clearProjectView();
+  me = null;
   app.innerHTML = `<div class="authwrap"><form class="auth stack" id="login">${brand}<h1>Вход в мастерскую</h1><p class="muted">Файлы, терминал и помощники ваших проектов</p><label>Логин<input required autocomplete="username" name="name" autofocus></label><label>Пароль<input required type="password" name="password" autocomplete="current-password"></label><div role="alert"></div><button class="primary">Войти ${ico("ChevronRight")}</button></form></div>`;
   api("/api/identity")
     .then((v) => {
@@ -271,6 +282,10 @@ async function reload(id = project?.id, next = path) {
   clearInterval(watch);
   const state = await api("/api/me");
   if (epoch !== tick) return;
+  if (project && (me.user !== state.user || !state.projects.some((p) => p.id === project.id))) {
+    clearProjectView();
+    me = state;
+  }
   if (!state.projects.some((p) => p.id === id)) id = state.projects[0]?.id;
   const [data, jobs] = id
     ? await Promise.all([
@@ -280,8 +295,7 @@ async function reload(id = project?.id, next = path) {
     : [null, []];
   if (epoch !== tick) return;
   if (id !== project?.id) {
-    tab = "source";
-    selected = "local";
+    clearProjectView();
     next = null;
   }
   me = state;
@@ -304,6 +318,9 @@ async function reload(id = project?.id, next = path) {
   );
 }
 let pollSequence = 0;
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && project) refreshJobs().catch((err) => notice(err.message));
+});
 async function refreshJobs(tick = epoch) {
   if (!project || tick !== epoch) return;
   const head = historyRows[0],

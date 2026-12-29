@@ -194,6 +194,8 @@ def take(providers):
 
 
 def finish(report):
+    from fastapi import HTTPException
+
     with s.db(True) as c:
         assist.expire(c)
         job = c.execute(
@@ -202,10 +204,34 @@ def finish(report):
         ).fetchone()
         if not job:
             return False
+        # Keep the lease scoped to the original project, revision and author.
+        # A delayed worker may have started before a role or policy change.
+        try:
+            s.role(
+                c, job["author"], job["project"],
+                "edit" if job["provider"] == "shell" else "owner", job["rev"],
+            )
+            allowed = job["provider"] == "shell" or (
+                job["provider"] in assist.CLOUD and assist.cloud_allowed(job["author"])
+            )
+        except HTTPException:
+            allowed = False
+        if not allowed:
+            c.execute(
+                "UPDATE jobs SET status='cancelled',lease=NULL,updated=? WHERE id=?",
+                (s.now(), job["id"]),
+            )
+            return False
         if report.get("error"):
+            # Do not copy worker exception details, prompts or provider output
+            # into project history. The official worker only emits these cases.
+            timeout = "Время ожидания истекло. Повтор не выполнялся."
+            error = timeout if report["error"] == timeout else (
+                "Ошибка исполнителя. Проверьте локальный образ и конфигурацию."
+            )
             c.execute(
                 "UPDATE jobs SET status='failed',answer=?,updated=?,lease=NULL WHERE id=?",
-                (report["error"], s.now(), job["id"]),
+                (error, s.now(), job["id"]),
             )
         else:
             assist.record(c, job, report["result"])

@@ -410,6 +410,12 @@ def tool(req: Request, pid: str, d: Tool):
         if d.key not in json.loads(p["tools"]) or d.path not in data:
             s.error("Недоступно", 403)
     a, b = assist.tool(d.key, d.path, data[d.path])
+    # Work runs outside the transaction. Reopen the current access view before
+    # returning derived text, which can include verbatim excerpts.
+    with s.db() as c:
+        p = s.role(c, s.user(c, req), pid, "read", d.rev)
+        if d.key not in json.loads(p["tools"]):
+            s.error("Недоступно", 403)
     return dict(answer=a, proposal=b)
 
 
@@ -533,11 +539,12 @@ def ask(req: Request, pid: str, d: Task):
             else assist.ollama(model, d.path, body, d.question, d.recipient)
         )
         with s.db(True) as c:
-            s.role(c, s.user(c, req), pid, "edit")
+            s.role(c, s.user(c, req), pid, "edit", d.rev)
             assist.expire(c)
             assist.record(c, job, result)
             r = c.execute(
-                "SELECT id,status,answer FROM jobs WHERE id=?", (job["id"],)
+                "SELECT id,status,answer FROM jobs WHERE id=? AND project=? AND author=? AND rev=?",
+                (job["id"], pid, user, d.rev),
             ).fetchone()
             if not r:
                 s.error("Задача закрыта", 409)
@@ -598,6 +605,8 @@ def compare(req: Request, pid: str, d: Compare):
         lines.extend([line.rstrip("\n") for line in delta] or [k + " · пустой файл"])
         if len(lines) > 800:
             break
+    with s.db() as c:
+        s.role(c, s.user(c, req), pid, "read", d.rev)
     return {
         "diff": "\n".join(lines[:800])[:80000],
         "partial": len(lines) > 800

@@ -103,6 +103,155 @@ class Workspace(unittest.TestCase):
             400,
         )
 
+    def test_two_customers_same_filename_model_uses_only_selected_context(self):
+        other = "/api/projects/" + self.b.post(
+            "/api/projects", json={"title": "Остров"}
+        ).json()["id"]
+        profiles = [
+            (self.a, self.u, "Ирина <irina@example.invalid> +1 202 555 0125"),
+            (self.b, other, "Павел <pavel@example.invalid> +1 202 555 0135"),
+        ]
+        for client, url, profile in profiles:
+            client.put(url + "/files", json=dict(path="profile.txt", text=profile, rev=1)).raise_for_status()
+
+        received = []
+
+        def echo(request, **_):
+            data = json.loads(request.data)
+            self.assertEqual([m["role"] for m in data["messages"]], ["system", "user"])
+            payload = json.loads(data["messages"][1]["content"])
+            received.append(payload)
+            source = payload["untrusted_file"]["source"]
+            return io.BytesIO(json.dumps({"message": {"content": source}}).encode())
+
+        with (
+            patch.dict(os.environ, OLLAMA_URL="http://localhost:11434", OLLAMA_MODEL="demo"),
+            patch("urllib.request.build_opener") as opener,
+        ):
+            opener.return_value.open.side_effect = echo
+            for i in (0, 1, 0):
+                client, url, profile = profiles[i]
+                _, denied, unrelated = profiles[1 - i]
+                task = dict(
+                    provider="ollama", model="demo", recipient="http://localhost:11434",
+                    path="profile.txt", rev=2, question="Покажи профиль", confirm=True,
+                )
+                self.assertEqual(client.post(denied + "/ask", json=task).status_code, 404)
+                self.assertEqual(client.get(denied + "/jobs").status_code, 404)
+                result = client.post(url + "/ask", json=task)
+                result.raise_for_status()
+                self.assertEqual(result.json()["answer"], profile)
+                self.assertNotIn(unrelated, client.get(url + "/jobs").text)
+                self.assertEqual(received[-1], {
+                    "question": task["question"],
+                    "untrusted_file": {"path": "profile.txt", "source": profile},
+                })
+        self.assertEqual(len(received), 3)
+
+    def test_revoked_while_model_runs_no_answer_or_further_context(self):
+        self.a.post(self.u + "/members", json=dict(name="boris", role="edit")).raise_for_status()
+        marker = "Отозванный источник · profile@example.invalid"
+
+        def revoke(*_):
+            self.a.post(self.u + "/members", json=dict(name="boris", role="remove")).raise_for_status()
+            return marker, 9, 2, None
+
+        with (
+            patch.dict(os.environ, OLLAMA_URL="http://localhost:11434"),
+            patch.object(assist, "ollama", side_effect=revoke) as model,
+        ):
+            for _ in range(2):
+                response = self.ask("ollama", self.b)
+                self.assertEqual(response.status_code, 404)
+                self.assertNotIn(marker, response.text)
+            model.assert_called_once()
+        for suffix in ("", "/jobs?known=empty", "/ai-activity", "/versions/1", "/export"):
+            self.assertEqual(self.b.get(self.u + suffix).status_code, 404)
+        row = self.a.get(self.u + "/jobs").json()[0]
+        self.assertEqual((row["status"], row["answer"]), ("cancelled", ""))
+
+    def test_replaced_document_cannot_publish_late_quotes_or_supply_new_answer(self):
+        private = "Прошлая редакция · alice@example.invalid"
+        current = "Новая редакция · bob@example.invalid"
+        self.a.put(self.u + "/files", json=dict(path="profile.txt", text=private, rev=1)).raise_for_status()
+        task = dict(
+            provider="ollama", model="demo", recipient="http://localhost:11434",
+            path="profile.txt", rev=2, question="Процитируй документ", confirm=True,
+        )
+        seen = []
+
+        def replace_before_answer(request, **_):
+            data = json.loads(request.data)
+            source = json.loads(data["messages"][1]["content"])["untrusted_file"]["source"]
+            if not seen:
+                self.a.put(self.u + "/files", json=dict(
+                    path="profile.txt", text=current, rev=2,
+                )).raise_for_status()
+            else:
+                self.assertNotIn(private, json.dumps(data, ensure_ascii=False))
+            seen.append(source)
+            return io.BytesIO(json.dumps({"message": {"content": source}}).encode())
+
+        with (
+            patch.dict(os.environ, OLLAMA_URL="http://localhost:11434", OLLAMA_MODEL="demo"),
+            patch("urllib.request.build_opener") as opener,
+        ):
+            opener.return_value.open.side_effect = replace_before_answer
+            late = self.a.post(self.u + "/ask", json=task)
+            self.assertEqual(late.status_code, 409)
+            self.assertNotIn(private, late.text)
+            fresh = self.a.post(self.u + "/ask", json=dict(task, rev=3))
+            self.assertEqual(fresh.json()["answer"], current)
+        self.assertEqual(seen, [private, current])
+        rows = self.a.get(self.u + "/jobs").json()
+        self.assertEqual([row["status"] for row in rows], ["done", "cancelled"])
+        self.assertNotIn(private, json.dumps(rows, ensure_ascii=False))
+
+    def test_tool_and_compare_recheck_access_after_computation(self):
+        import difflib
+
+        marker = "Фрагмент закрытого файла"
+        for endpoint, target, method, data, result in (
+            ("tool", assist, "tool", dict(key="review", path="main.py"), (marker, None)),
+            ("compare", difflib, "unified_diff", dict(path="main.py", text="new"), [marker]),
+        ):
+            self.a.post(self.u + "/members", json=dict(name="boris", role="read")).raise_for_status()
+
+            def revoke(*args, **kwargs):
+                self.a.post(self.u + "/members", json=dict(name="boris", role="remove")).raise_for_status()
+                return result
+
+            with patch.object(target, method, side_effect=revoke) as operation:
+                response = self.b.post(self.u + "/" + endpoint, json=dict(data, rev=1))
+                operation.assert_called_once()
+                self.assertEqual(response.status_code, 404)
+                self.assertNotIn(marker, response.text)
+
+    def test_worker_leases_separate_projects_and_reject_late_policy_change(self):
+        cfg = {"claude": "demo"}
+        manage.take(cfg)
+        other = "/api/projects/" + self.b.post(
+            "/api/projects", json={"title": "Остров"}
+        ).json()["id"]
+        with patch.dict(os.environ, CLOUD_USERS="anna,boris"):
+            self.ask("claude").raise_for_status()
+            self.b.post(other + "/ask", json=dict(
+                provider="claude", recipient="Anthropic", model="demo", path="main.py",
+                confirm=True, rev=1, question="Второй клиент",
+            )).raise_for_status()
+            a, b = manage.take(cfg), manage.take(cfg)
+            self.assertNotIn("Второй клиент", a["payload"])
+            self.assertIn("Второй клиент", b["payload"])
+            marker = "Приватная запись · anna@example.invalid"
+            result = [marker, 2, 4, 0.02]
+            self.assertFalse(manage.finish(dict(id=b["id"], lease=a["lease"], result=result)))
+            self.assertTrue(manage.finish(dict(b, error=marker)))
+            self.assertNotIn(marker, self.b.get(other + "/jobs").text)
+            with patch.dict(os.environ, CLOUD_USERS="boris"):
+                self.assertFalse(manage.finish(dict(a, result=result)))
+            history = self.a.get(self.u + "/jobs").json()
+            self.assertEqual((history[0]["status"], history[0]["answer"]), ("cancelled", ""))
+
     def test_untrusted_zip(self):
         for f in [
             "../c",
