@@ -43,6 +43,8 @@ def transmitted(path, body, question, mask_contacts):
 
 def dispatch_digest(job):
     fields = ("id", "provider", "model", "mask_contacts", "payload")
+    if "source_paths" in job:
+        fields += ("source_paths",)
     encoded = json.dumps([job[key] for key in fields], ensure_ascii=False)
     return hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -54,11 +56,22 @@ def check_dispatch(job):
         if type(mode) is not bool or job["delivery_digest"] != dispatch_digest(job):
             raise ValueError()
         context = json.loads(job["payload"].split("\n", 1)[1])
-        file = context["untrusted_file"]
-        fields = file["path"], file["source"], context["question"]
-        if not all(isinstance(value, str) for value in fields):
+        if "source_paths" in job:
+            attachments = context["attachments"]
+            paths = job["source_paths"]
+            if (not isinstance(paths, list) or not isinstance(attachments, list)
+                or len(paths) != len(attachments) or any(local_only(path) for path in paths)):
+                raise ValueError()
+        else:
+            attachments = [context["untrusted_file"]]
+        question = context["question"]
+        if not isinstance(question, str) or (mode and masked(question) != question):
             raise ValueError()
-        if local_only(file["path"]) or transmitted(*fields, mode) != fields:
-            raise ValueError()
+        for file in attachments:
+            fields = file["path"], file["source"], question
+            if not all(isinstance(value, str) for value in fields):
+                raise ValueError()
+            if local_only(file["path"]) or transmitted(*fields, mode) != fields:
+                raise ValueError()
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError("Требуется повторная проверка передачи") from exc

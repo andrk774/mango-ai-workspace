@@ -99,12 +99,16 @@ def validate(files):
     if not 1 <= len(files) <= COUNT:
         raise ValueError("Нужно от 1 до 300 файлов")
     seen = set()
+    spellings = {}
     dirs = set()
     size = 0
     for name, body in files.items():
         key = unicodedata.normalize("NFC", path(name)).casefold()
         check_secrets(name)
         parents = {str(p) for p in PurePosixPath(key).parents}
+        if key in spellings:
+            raise ValueError(f"Конфликт путей {spellings[key]} и {name}")
+        spellings[key]=name
         if key in seen | dirs or parents & seen:
             raise ValueError("Конфликт путей")
         seen.add(key)
@@ -171,8 +175,11 @@ def pack(files):
     validate(files)
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w", compression=8) as z:
-        for k, v in files.items():
-            z.writestr(k, v.encode())
+        for k, v in sorted(files.items()):
+            info = zipfile.ZipInfo(k)
+            info.create_system = 3
+            info.external_attr = 0o100600 << 16
+            z.writestr(info, v.encode(), compress_type=8, compresslevel=6)
     return b.getvalue()
 
 
@@ -184,9 +191,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def github(repo, branch):
     if not re.fullmatch(
         "[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}", repo
-    ) or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,64}", branch):
+    ) or len(branch)>65 or ".." in branch or not all(
+        re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,64}",part) and not part.endswith((".", ".lock")) for part in branch.split("/")
+    ):
         raise ValueError("Введите owner/repo и имя ветки")
-    url = f"https://codeload.github.com/{repo}/zip/refs/heads/{branch}"
+    ref=branch if re.fullmatch("[0-9a-fA-F]{40}", branch) else "refs/heads/"+branch
+    url = f"https://codeload.github.com/{repo}/zip/{ref}"
     try:
         with urllib.request.build_opener(NoRedirect()).open(url, timeout=25) as r:
             data = r.read(4194305)

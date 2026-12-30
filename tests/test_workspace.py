@@ -6,6 +6,7 @@ import json
 import io
 import zipfile
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from fastapi.testclient import TestClient
@@ -303,26 +304,16 @@ class Workspace(unittest.TestCase):
         self.assertEqual(self.a.post("/api/logout").status_code, 200)
         self.assertEqual(self.a.get(self.u).status_code, 401)
 
-    def ask(self, provider="shell", client=None, confirm=True):
+    def ask(self, provider="shell", client=None, confirm=True, question="python main.py"):
         client = client or self.a
-        target = {}
-        if provider in (*assist.CLOUD, "ollama"):
-            state = client.get("/api/me").json()
-            target = dict(
-                model=state["providers"].get(provider),
-                recipient=state["recipients"].get(provider),
-            )
-        return client.post(
-            self.u + "/ask",
-            json=dict(
-                provider=provider,
-                confirm=confirm,
-                question="python main.py",
-                rev=1,
-                path="main.py",
-                **target,
-            ),
+        data = dict(
+            provider=provider, confirm=confirm, question=question, rev=1, path="main.py"
         )
+        if provider not in ("local", "shell"):
+            state = client.get("/api/me").json()
+            data.update(model=state["providers"].get(provider),
+                        recipient=state["recipients"].get(provider))
+        return client.post(self.u + "/ask", json=data)
 
     def test_queue(self):
         self.assertEqual(self.ask().status_code, 503)
@@ -461,14 +452,64 @@ class Workspace(unittest.TestCase):
             manage.backup()
         self.assertFalse(list((s.HOME / "backups").iterdir()))
 
-    def test_backup(self):
-        import contextlib
+    def test_rotation_preserves_last_14_even_when_timestamps_tie(self):
+        snapshots = []
+        suffixes = [f"{i:06x}" for i in range(18, 0, -1)]
+        with (
+            patch.object(manage.time, "strftime", return_value="20260101-120000"),
+            patch.object(manage.secrets, "token_hex", side_effect=suffixes),
+        ):
+            for _ in range(18):
+                saved = manage.backup()
+                self.assertTrue(saved.is_file())
+                os.utime(saved, (123, 123))
+                snapshots.append(saved)
+        self.assertEqual(set(saved.parent.glob("*.sqlite")), set(snapshots[-14:]))
 
+    def test_rotation_includes_legacy_snapshots_and_ignores_unrelated_files(self):
+        folder = s.HOME / "backups"
+        old = folder / "20250101-120000-ffffff.sqlite"
+        newer = folder / "20250101-120000-000001.sqlite"
+        manage.backup().rename(old)
+        manage.backup().rename(newer)
+        os.utime(old, (100, 100))
+        os.utime(newer, (101, 101))
+        other = folder / "20000101-120000-report.sqlite"
+        other.write_text("keep")
+        foreign = folder / "20000101-120000-badc0d.sqlite"
+        with closing(sqlite3.connect(foreign)) as db:
+            db.execute("CREATE TABLE other(id INTEGER)")
+        link = folder / "20000101-120000-abcdef.sqlite"
+        link.symlink_to(other)
+        with (
+            patch.dict(os.environ, BACKUP_HOURS="24"),
+            patch.object(manage.shutil, "disk_usage") as disk,
+        ):
+            disk.return_value.free = 1024**3
+            manage.auto_backup()
+        self.assertEqual(len(list(folder.glob("*.sqlite"))), 6)
+        for _ in range(12):
+            manage.backup()
+        self.assertFalse(old.exists())
+        self.assertTrue(newer.is_file())
+        self.assertEqual(other.read_text(), "keep")
+        self.assertTrue(foreign.is_file())
+        self.assertTrue(link.is_symlink())
+
+    def test_backup_rejects_redirected_directory(self):
+        other = s.HOME / "other"
+        other.mkdir()
+        (s.HOME / "backups").symlink_to(other, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            manage.backup()
+        self.assertFalse(list(other.iterdir()))
+
+    def test_backup(self):
         manage.take({})
         self.ask().raise_for_status()
         manage.take({})
         saved = manage.backup()
-        with contextlib.closing(sqlite3.connect(saved)) as c:
+        with closing(sqlite3.connect(saved)) as c:
             self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(
                 c.execute("SELECT count(*) FROM sessions").fetchone()[0], 0
@@ -573,16 +614,7 @@ class Workspace(unittest.TestCase):
         ):
             self.assertEqual(self.ask("ollama", confirm="yes").status_code, 422)
             for provider in ("shell", "local", "ollama"):
-                result = self.a.post(
-                    self.u + "/ask",
-                    json=dict(
-                        provider=provider,
-                        confirm=True,
-                        question="note " + marker,
-                        rev=1,
-                        path="main.py",
-                    ),
-                )
+                result = self.ask(provider, question="note " + marker)
                 self.assertEqual(result.status_code, 400)
                 self.assertNotIn(marker, result.text)
             model.assert_not_called()
@@ -731,7 +763,8 @@ class Workspace(unittest.TestCase):
         with (
             patch.dict(os.environ, CLOUD_USERS="anna", OLLAMA_URL="http://localhost:11434",
                        OLLAMA_MODEL="demo"), patch("urllib.request.build_opener") as opener,
-            patch.object(worker.subprocess, "Popen") as launch,
+            # The local analyzer uses its own process. Only the network worker must stay idle.
+            patch.object(worker, "subprocess") as process,
         ):
             for provider, recipient in (("ollama", os.environ["OLLAMA_URL"]), ("claude", "Anthropic")):
                 task = dict(path=path, rev=2, question="Сводка", provider=provider,
@@ -753,7 +786,7 @@ class Workspace(unittest.TestCase):
             local = dict(path=path, rev=2, question="Сводка", provider="local")
             self.a.post(self.u + "/ask", json=local).raise_for_status()
             opener.assert_not_called()
-            launch.assert_not_called()
+            process.Popen.assert_not_called()
 
     def test_cloud_consent_is_specific_and_required_for_legacy_jobs(self):
         cfg = {"claude": "chosen"}
@@ -848,6 +881,39 @@ class Workspace(unittest.TestCase):
             self.assertEqual(self.ask("claude").status_code, 429)
             self.assertEqual(self.a.get(self.u).json()["cloudToday"], 1)
             self.assertEqual(self.a.get(self.u).json()["usage"][0]["cost"], 0.01)
+
+    def test_model_consent_precedes_file_read_and_quota(self):
+        with (
+            patch.dict(
+                os.environ, CLOUD_USERS="anna", OLLAMA_URL="http://localhost",
+                OLLAMA_MODEL="first",
+            ),
+            patch.object(assist, "ollama", return_value=("ok", 1, 1, None)) as ollama,
+        ):
+            manage.take(dict.fromkeys(assist.CLOUD, "first"))
+            shown = self.a.get("/api/me").json()["providers"]
+            manage.take(dict.fromkeys(assist.CLOUD, "second"))
+            os.environ["OLLAMA_MODEL"] = "second"
+            with patch.object(s, "read", wraps=s.read) as read:
+                for provider in (*assist.CLOUD, "ollama"):
+                    for consent in ({}, {"model": shown[provider]}):
+                        with self.subTest(provider=provider, consent=consent):
+                            data = dict(
+                                provider=provider, path="main.py", question="q",
+                                rev=1, confirm=True, **consent,
+                            )
+                            r = self.a.post(self.u + "/ask", json=data)
+                            self.assertEqual(r.status_code, 409)
+                read.assert_not_called()
+                ollama.assert_not_called()
+            self.assertEqual(self.a.get(self.u + "/jobs").json(), [])
+            self.assertEqual(self.a.get(self.u).json()["today"], 0)
+            self.ask("ollama").raise_for_status()
+            self.assertEqual(ollama.call_args.args[0], "second")
+            self.ask("claude").raise_for_status()
+            self.assertIsNone(manage.take({"claude": "third"}))
+            job = self.a.get(self.u + "/jobs").json()[0]
+            self.assertEqual((job["model"], job["status"]), ("second", "failed"))
 
     def test_cloud_access_rechecked_before_dispatch(self):
         cfg = {"claude": "test"}

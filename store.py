@@ -28,7 +28,23 @@ CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,project TEXT REFERENCES
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,project TEXT REFERENCES projects ON DELETE CASCADE,rev INTEGER,author TEXT,kind TEXT,provider TEXT,path TEXT,prompt TEXT,status TEXT,answer TEXT DEFAULT '',created INTEGER,updated INTEGER,lease TEXT,model TEXT);
 CREATE TABLE IF NOT EXISTS job_metrics(id TEXT PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS job_approvals(id TEXT PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,digest TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS task_counter(id INTEGER PRIMARY KEY, value INTEGER);
+INSERT OR IGNORE INTO task_counter SELECT 1,coalesce(max(rowid),0) FROM jobs;
 CREATE TABLE IF NOT EXISTS usage(id TEXT PRIMARY KEY,owner TEXT,project TEXT,ts INTEGER,provider TEXT,model TEXT,input INTEGER,output INTEGER,cost REAL);
+CREATE TABLE IF NOT EXISTS personal(project TEXT REFERENCES projects ON DELETE CASCADE,name TEXT REFERENCES users,
+ note TEXT,pin INTEGER,PRIMARY KEY(project,name));
+CREATE TABLE IF NOT EXISTS marks(project TEXT,rev INTEGER,label TEXT,PRIMARY KEY(project,rev),
+ FOREIGN KEY(project,rev) REFERENCES versions(project,rev) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS policies(project TEXT PRIMARY KEY REFERENCES projects ON DELETE CASCADE, config TEXT);
+CREATE TABLE IF NOT EXISTS permissions(project TEXT,name TEXT,config TEXT,PRIMARY KEY(project,name),
+ FOREIGN KEY(project,name) REFERENCES members(project,name) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS extras(job TEXT PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,visibility TEXT,
+ pending TEXT,details TEXT DEFAULT '{}');
+CREATE TRIGGER IF NOT EXISTS forget_pending AFTER UPDATE OF status ON jobs
+ WHEN NEW.status!='queued' BEGIN UPDATE extras SET pending=NULL WHERE job=NEW.id; END;
+CREATE TABLE IF NOT EXISTS requests(project TEXT REFERENCES projects ON DELETE CASCADE,author TEXT,
+ token TEXT,job TEXT,PRIMARY KEY(project,author,token));
+CREATE TABLE IF NOT EXISTS authors(job TEXT PRIMARY KEY REFERENCES usage ON DELETE CASCADE,author TEXT);
 CREATE INDEX IF NOT EXISTS limits ON usage(owner,ts);
 CREATE INDEX IF NOT EXISTS work ON jobs(status,created);
 CREATE INDEX IF NOT EXISTS timeline ON events(project,id);
@@ -166,6 +182,10 @@ def role(c, name, pid, level="read", rev=None):
         and row["role"] == "read"
     ):
         error("Недостаточно прав", 403)
+    if level == "edit" and policy(c,pid).get("archived"):
+        error("Проект в архиве",403)
+    if level != "snapshot" and permissions(c,pid,name).get("snapshot"):
+        error("Доступна только текущая копия",403)
     if rev is not None and rev != row["rev"]:
         error("Версия изменилась. Скопируйте правки и обновите проект.", 409)
     return row
@@ -195,6 +215,8 @@ def save(c, pid, name, prev, data, note):
     import files
 
     files.validate(data)
+    if policy(c,pid).get("archived"):
+        error("Проект в архиве",403)
     rev = prev + 1
     if not c.execute(
         "UPDATE projects SET rev=?,updated=? WHERE id=? AND rev=?",
@@ -208,11 +230,11 @@ def save(c, pid, name, prev, data, note):
         "INSERT INTO versions VALUES(?,?,?,?,?,?)", (pid, rev, raw, name, now(), note)
     )
     c.execute(
-        "DELETE FROM versions WHERE project=? AND rev>1 AND rev<=?", (pid, rev - 30)
+        "DELETE FROM versions WHERE project=? AND rev>1 AND rev<=? AND NOT EXISTS (SELECT 1 FROM marks m WHERE m.project=versions.project AND m.rev=versions.rev)", (pid, rev - 30)
     )
     c.execute(
-        "UPDATE jobs SET status='cancelled',lease=NULL WHERE project=? AND status IN ('queued','running')",
-        (pid,),
+        "UPDATE jobs SET status='cancelled',answer=?,lease=NULL WHERE project=? AND status IN ('queued','running')",
+        (f"Сохранена версия {rev}",pid),
     )
     audit(c, pid, name, note)
     return rev
@@ -233,3 +255,19 @@ def create(c, name, title, data, source):
     )
     save(c, pid, name, 0, data, "Создана рабочая копия")
     return {"id": pid}
+
+
+def policy(c, pid):
+    row=c.execute("SELECT config FROM policies WHERE project=?",(pid,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def permissions(c,pid,user):
+    row=c.execute("SELECT config FROM permissions WHERE project=? AND name=?",(pid,user)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def editable(c,pid,user,paths):
+    folder=permissions(c,pid,user).get("folder")
+    if folder and any(not path.startswith(folder+"/") for path in paths):
+        error("Изменения разрешены только в выбранной папке",403)

@@ -1,6 +1,7 @@
 """Standalone host process. No web access to Docker, tested with rootless Engine."""
 
 import argparse
+import inspect
 import os
 import subprocess
 import sys
@@ -21,9 +22,22 @@ CLI = {
     "gemini": ("GEMINI_API_KEY", "gemini-2.5-flash"),
 }
 # Executed exclusively by a fixed Python image. No host or application directories mounted.
-BOOT = r"""
-import json,sys,os,subprocess,tempfile,resource
-from pathlib import Path
+
+def limits(root):
+    """This function is also embedded verbatim in the isolated Python bootstrap."""
+    try:
+        return (0 < int((root / "memory.max").read_text()) <= 192 * 1024**2
+                and 0 < int((root / "pids.max").read_text()) <= 12)
+    except (ValueError, OSError):
+        return False
+
+
+CHECK = "from pathlib import Path\n" + inspect.getsource(limits) + """
+if not limits(Path('/sys/fs/cgroup')):
+ raise SystemExit(78)
+"""
+BOOT = CHECK + r"""
+import json,sys,os,subprocess,tempfile,resource,threading
 os.chdir('/job')
 job=json.load(sys.stdin)
 for k,v in job['files'].items():
@@ -33,12 +47,54 @@ for k,v in job['files'].items():
  with p.open('x') as f:f.write(v)
 for key,value in [('CPU',8),('AS',128*1024**2),('FSIZE',65536),('NOFILE',64),('CORE',0)]:
  resource.setrlimit(getattr(resource,'RLIMIT_'+key),(value,value))
-with tempfile.TemporaryFile(dir='/job') as out:
- r=subprocess.run(['/bin/sh','-c',job['command']],stdin=subprocess.DEVNULL,stdout=out,stderr=subprocess.STDOUT,env={'HOME':'/job','TMPDIR':'/job','PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'})
- out.seek(0)
- result=out.read(48000).decode('utf8','replace')
- print(json.dumps([r.returncode,result]))
+output = ['','']
+def collect(pipe,i):
+ first,tail=b'',b''
+ count=0
+ while chunk:=pipe.read(8192):
+  count+=len(chunk)
+  take=12000-len(first)
+  first+=chunk[:take]
+  tail=(tail+chunk[take:])[-12000:]
+ output[i]=((first+tail).decode('utf8','replace'),count>24000)
+with tempfile.TemporaryFile(dir='/job') as src:
+ src.write(job.get('stdin','').encode())
+ src.seek(0)
+ r=subprocess.Popen(['/bin/sh','-c',job['command']],stdin=src,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env={'HOME':'/job','TMPDIR':'/job','PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'})
+ t=threading.Thread(target=collect,args=(r.stderr,1))
+ t.start()
+ collect(r.stdout,0)
+ t.join()
+ print(json.dumps([r.wait(),output[0][0],output[1][0],any(x[1] for x in output),sys.version.split()[0]]))
 """
+
+
+def preflight():
+    args = build("maw-probe-" + secrets.token_hex(12), "shell", {})
+    result = subprocess.run(args[:-1] + [CHECK], stdin=subprocess.DEVNULL, timeout=20)
+    if result.returncode:
+        raise RuntimeError("Терминал заблокирован. Проверьте cgroup v2, memory.max ≤ 192 МиБ и pids.max ≤ 12.")
+
+
+def isolated(key, network):
+    peers = [entry.get("Name") for entry in network.get("Containers", {}).values()]
+    return (
+        network.get("Internal") is True and network.get("Driver") == "bridge"
+        and not network.get("EnableIPv6")
+        and network.get("Options", {}).get("com.docker.network.bridge.gateway_mode_ipv4") == "isolated"
+        and peers == ["maw-egress-" + key]
+    )
+
+
+def gateway_ready(key):
+    try:
+        result = subprocess.run(
+            ["docker", "network", "inspect", "maw-" + key],
+            capture_output=True, timeout=5, check=True,
+        )
+        return isolated(key, json.loads(result.stdout)[0])
+    except (ValueError, KeyError, IndexError, subprocess.SubprocessError):
+        return False
 
 
 def available():
@@ -48,6 +104,7 @@ def available():
     for key, (secret, model) in CLI.items():
         if (
             os.environ.get(secret)
+            and gateway_ready(key)
             and subprocess.run(
                 ["docker", "image", "inspect", "mango-assist-" + key + ":0.1.0"],
                 stdout=subprocess.DEVNULL,
@@ -59,10 +116,34 @@ def available():
     return cfg
 
 
+def stopped(value):
+    if isinstance(value, list):
+        return any(map(stopped, value))
+    if not isinstance(value, dict):
+        return False
+    return any(
+        (key in ("stop_reason", "finish_reason", "finishReason", "done_reason", "reason", "subtype")
+         and str(v).lower() in ("length", "max_tokens", "max_output_tokens", "error_max_turns"))
+        or stopped(v) for key, v in value.items()
+    )
+
+
 def parse(key, output):
+    result = parse_output(key, output)
     if key == "shell":
-        code, text = json.loads(output)
-        return (f"{text}\nКод выхода: {code}", None, None, 0)
+        return result
+    data = [json.loads(line) for line in output.splitlines() if line.strip()] if key == "codex" else json.loads(output)
+    if stopped(data):
+        return (*result, {"truncated": True})
+    return result
+
+
+def parse_output(key, output):
+    if key == "shell":
+        code, out, err, truncated, version = json.loads(output)
+        text = "\n".join(filter(None, (out, err, "Вывод сокращён, показаны начало и конец." if truncated else "", f"Код выхода: {code}")))
+        return (text, None, None, 0, dict(stdout=out, stderr=err, truncated=truncated,
+                python=version, image=PYTHON, exit=code, memoryMiB=192, pids=12, cpus=0.5))
     if key == "codex":
         events = [json.loads(line) for line in output.splitlines() if line.strip()]
         text = "\n".join(
@@ -71,7 +152,7 @@ def parse(key, output):
             if e.get("type") == "item.completed"
             and e["item"].get("type") == "agent_message"
         )
-        usage = next((e["usage"] for e in events if e["type"] == "turn.completed"), {})
+        usage = next((e.get("usage", {}) for e in events if e["type"] == "turn.completed"), {})
         return text, usage.get("input_tokens"), usage.get("output_tokens"), None
     data = json.loads(output)
     if key == "claude":
@@ -181,7 +262,10 @@ def build(name, key, cfg):
     return (
         args
         + [
-            "--network=bridge",
+            "--network=maw-" + key,
+            "--dns=127.0.0.1",
+            "-e", f"HTTPS_PROXY=http://maw-egress-{key}:8080",
+            "-e", f"https_proxy=http://maw-egress-{key}:8080",
             "--memory=768m",
             "--cpus=1",
             "--pids-limit=64",
@@ -209,11 +293,15 @@ def execute(job, cfg):
     if key != "shell":
         privacy.check_dispatch(job)
     cfg = {} if key == "shell" else {key: job["model"]}
+    if job.get("runtime") and job["runtime"]!=os.getenv("WORKSPACE_RUNTIME"):
+        raise ValueError("Требуемый runtime недоступен")
     name = "maw-" + secrets.token_hex(12)
     payload = job["payload"]
     raw = (
         json.dumps(payload, ensure_ascii=False) if key == "shell" else payload
     ).encode()
+    if key != "shell" and not gateway_ready(key):
+        raise ValueError("Шлюз недоступен")
     args = build(name, key, cfg)
     proc = subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
@@ -284,8 +372,10 @@ def run(container=None, once=False):
     subprocess.run(
         ["docker", "image", "inspect", PYTHON], check=True, stdout=subprocess.DEVNULL
     )
-    cfg = available()
+    preflight()
     while True:
+        cfg = available()
+        cfg["runtime"]=os.getenv("WORKSPACE_RUNTIME","")
         try:
             job = invoke("take", cfg)
             if job:

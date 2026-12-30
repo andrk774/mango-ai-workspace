@@ -11,6 +11,9 @@ import time
 import argparse
 import contextlib
 import shutil
+import re
+import stat
+from dataclasses import dataclass, field
 from pathlib import Path
 import store as s
 import assist
@@ -30,20 +33,66 @@ def private_snapshot(directory):
         tmp.unlink(missing_ok=True)
 
 
-def backup():
+@dataclass(order=True)
+class Snapshot:
+    number: int
+    timestamp: str
+    modified_ns: int
+    inode: int
+    path: Path = field(compare=False)
+
+
+def backup_directory():
     target = s.HOME / "backups"
+    if target.is_symlink():
+        raise ValueError("Каталог backups не должен быть символической ссылкой")
+    return target
+
+
+def snapshots(directory):
+    for path in directory.glob("*.sqlite"):
+        match = re.fullmatch(
+            r"([0-9]{8}-[0-9]{6})-(?:n([1-9][0-9]*)-)?[0-9a-f]{6}\.sqlite",
+            path.name,
+        )
+        if not match:
+            continue
+        try:
+            time.strptime(match[1], "%Y%m%d-%H%M%S")
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            # A matching name alone does not identify a Workspace database.
+            uri = path.as_uri() + "?mode=ro&immutable=1"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                tables = db.execute(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='table' "
+                    "AND name IN ('projects','versions','jobs','usage','worker')"
+                ).fetchone()[0]
+        except (ValueError, FileNotFoundError, sqlite3.DatabaseError):
+            continue
+        if tables == 5:
+            # Legacy names lack a sequence. Never use the random suffix to break ties.
+            yield Snapshot(
+                int(match[2] or 0), match[1], info.st_mtime_ns, info.st_ino, path
+            )
+
+
+def backup():
+    target = backup_directory()
     target.mkdir(exist_ok=True, mode=0o700)
-    path = target / (
-        time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-        + "-"
-        + secrets.token_hex(3)
-        + ".sqlite"
-    )
     with private_snapshot(target) as tmp:
         write_backup(tmp)
-        os.link(tmp, path)
-    for expired in sorted(target.glob("????????-??????-??????.sqlite"))[:-14]:
-        expired.unlink()
+        # Serialize publication and rotation across CLI and web processes.
+        with s.db(True):
+            previous = sorted(snapshots(target))
+            number = previous[-1].number + 1 if previous else 1
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+            path = target / f"{stamp}-n{number}-{secrets.token_hex(3)}.sqlite"
+            os.link(tmp, path)
+            for expired in previous[:-13]:
+                expired.path.unlink(missing_ok=True)
     return path
 
 
@@ -101,14 +150,19 @@ def restore(src):
         os.link(tmp, db)
 
 
+def maintenance():
+    with s.db(True) as c:
+        assist.expire(c)
+    auto_backup()
+
+
 def auto_backup():
     hours = int(os.getenv("BACKUP_HOURS", "24"))
-    latest = max(
-        [p.stat().st_mtime for p in (s.HOME / "backups").glob("*.sqlite")], default=0
-    )
+    if hours <= 0:
+        return
+    latest = max((snap.modified_ns for snap in snapshots(backup_directory())), default=0)
     if (
-        hours > 0
-        and time.time() - latest > 3600 * hours
+        time.time() - latest / 1e9 > 3600 * hours
         and shutil.disk_usage(s.HOME).free
         > (s.HOME / "workspace.db").stat().st_size * 3 + 128 * 1024**2
     ):
@@ -149,13 +203,15 @@ def take(providers):
             return
         if (provider == "shell") != (job["kind"] == "shell"):
             return reject("Тип задания изменился")
+        config = s.policy(c, p["id"])
         if provider != "shell":
             # Recheck at handoff, before loading the project or sharing any file.
-            if privacy.local_only(job["path"]):
+            if assist.restricted(job["path"], config):
                 return reject("Для этого файла доступен только локальный анализ.")
             reason = None
             if (
                 provider not in assist.CLOUD
+                or not config.get("cloud", True)
                 or p["role"] != "owner"
                 or not assist.cloud_allowed(job["author"])
                 or int(os.getenv("DAILY_CLOUD_TASKS", "10")) <= 0
@@ -171,21 +227,49 @@ def take(providers):
             ).fetchone()
             if not approval:
                 return reject("Нужно заново подтвердить передачу файла.")
+        extra = c.execute("SELECT pending FROM extras WHERE job=?", (job["id"],)).fetchone()
+        prepared = json.loads(extra["pending"]) if extra and extra["pending"] else {}
+        if not isinstance(prepared, dict):
+            return reject("Повторите подтверждение запроса")
         data = s.read(c, p["id"], p["rev"])
-        if provider != "shell":
-            body = data.get(job["path"])
+        runtime = ""
+        if provider == "shell":
+            runtime = config.get("runtime", "")
+            scripts = config.get("scripts", {})
+            if (not s.permissions(c, p["id"], job["author"]).get("shell", True)
+                or (runtime and providers.get("runtime") != runtime)
+                or (scripts and job["prompt"] not in scripts)):
+                return reject("Среда или сценарий недоступны")
+            subset = prepared.get("paths")
+            if subset is not None and any(path not in data for path in subset):
+                return reject("Состав файлов изменился")
+            payload = dict(files=data if subset is None else {k:data[k] for k in subset},
+                           command=scripts.get(job["prompt"],job["prompt"]), stdin=prepared.get("stdin", ""))
+        else:
             digest = approval["digest"]
-            mask = {"masked": True, "original": False}.get(digest.partition(":")[0])
-            if (
-                body is None or len(body) > 30000 or files.SECRET.search(body)
-                or digest != assist.approval(job, body, mask)
-            ):
-                return reject("Файл или задание изменились. Подтвердите запрос заново.")
-            fields = privacy.transmitted(job["path"], body, job["prompt"], mask)
-            if privacy.local_only(fields[0]) or (
-                mask is None and fields != privacy.transmitted(*fields, True)
-            ):
-                return reject("Проверьте конфиденциальность и подтвердите запрос заново.")
+            if digest.startswith("bundle:"):
+                paths = prepared.get("paths")
+                if (not isinstance(paths, list) or type(prepared.get("mask")) is not bool
+                    or not isinstance(prepared.get("payload"), str)
+                    or any(not isinstance(path, str) or path not in data or assist.restricted(path, config)
+                           or files.SECRET.search(data[path]) for path in paths)
+                    or files.SECRET.search(prepared["payload"])
+                    or digest != assist.bundle_approval(job, prepared, data)):
+                    return reject("Состав или доступ изменились. Нужен новый просмотр.")
+                mask = prepared["mask"]
+                payload = prepared["payload"]
+            else:
+                body = data.get(job["path"])
+                mask = {"masked": True, "original": False}.get(digest.partition(":")[0])
+                if (body is None or len(body) > 30000 or files.SECRET.search(body)
+                    or digest != assist.approval(job, body, mask)):
+                    return reject("Файл или задание изменились. Подтвердите запрос заново.")
+                fields = privacy.transmitted(job["path"], body, job["prompt"], mask)
+                if privacy.local_only(fields[0]) or (
+                    mask is None and fields != privacy.transmitted(*fields, True)
+                ):
+                    return reject("Проверьте конфиденциальность и подтвердите запрос заново.")
+                payload = assist.prompt(*fields)
             c.execute("DELETE FROM job_approvals WHERE id=?", (job["id"],))
         lease = s.token()
         c.execute(
@@ -197,11 +281,12 @@ def take(providers):
             lease=lease,
             provider=job["provider"],
             model=job["model"],
-            payload=dict(files=data, command=job["prompt"])
-            if job["provider"] == "shell"
-            else assist.prompt(*fields),
+            payload=payload,
+            runtime=runtime,
         )
         if provider != "shell":
+            if digest.startswith("bundle:"):
+                dispatch["source_paths"] = paths
             dispatch["mask_contacts"] = bool(mask)
             dispatch["delivery_digest"] = privacy.dispatch_digest(dispatch)
         return dispatch

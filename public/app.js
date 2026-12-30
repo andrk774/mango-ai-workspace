@@ -47,10 +47,10 @@ let me,
   askPending = false,
   modalAction;
 const url = (suffix = "") => "/api/projects/" + project.id + suffix;
-const writable = () => project.role !== "read";
+const writable = () => project.role !== "read" && !project.policy.archived;
 const owner = () => project.role === "owner";
-const active = () =>
-  historyRows.some((j) => ["running", "queued"].includes(j.status));
+const inProgress = (job) => ["queued", "running"].includes(job.status);
+const active = () => historyRows.some(inProgress);
 const dirty = () =>
   project &&
   $("#code") &&
@@ -108,7 +108,14 @@ function dialog(title, html, submit = "", fn = null, wide = false) {
   if (!modal.open) modal.showModal();
   modal.scrollTop = 0;
 }
-function clearProjectView() {
+function clearProjectView(keepDrafts = false) {
+  if (!keepDrafts) {
+    drafts.clear();
+    retries.clear();
+  }
+  navBack.length = navFuture.length = 0;
+  unreadJobs.clear();
+  focusMode = false;
   clearInterval(watch);
   project = path = toolResult = null;
   tab = "source";
@@ -137,47 +144,63 @@ function signIn() {
     .catch(() => {});
 }
 function sidebar() {
-  return `<div class="shade" data-a="menu"></div><aside>${brand}${btn("new", "Новый проект", "Plus", "", "new")}<div><div class="hint">Проекты · ${me.projects.length}</div>${me.projects.map((p) => `<button data-a="open" data-id="${p.id}" class="${p.id === project?.id ? "picked" : ""}">${ico(p.id === project?.id ? "FolderOpen" : "Folder")}<span class="cut">${esc(p.title)}</span></button>`).join("")}</div>
+  return `<div class="shade" data-a="menu"></div><aside>${brand}${btn("new", "Новый проект", "Plus", "", "new")}<div><div class="hint">Проекты · ${me.projects.length}</div><input id="projectQuery" aria-label="Найти проект" placeholder="Поиск проектов">${me.projects.map((p) => `<button data-a="open" data-id="${p.id}" class="${p.id === project?.id ? "picked" : ""}">${ico(p.id === project?.id ? "FolderOpen" : "Folder")}<span class="cut">${p.pin ? "★ " : ""}${p.archived ? "Архив · " : ""}${esc(p.title)}${me.projects.some((x) => x.id !== p.id && x.title === p.title) ? " · " + esc(p.owner) + " · " + esc(p.id.slice(0, 6)) : ""}</span></button>`).join("")}</div>
  <div class="block">${btn("import", "Импорт ZIP", "ArrowUpFromLine")}${btn("github", "Из GitHub", "Branch")}</div>
- ${project ? `<div class="block"><div class="hint">Управление</div>${btn("versions", "История версий", "History")}${btn("members", "Участники", "Users")}${btn("plugins", "Расширения", "Boxes")}${btn("usage", "Использование", "Activity")}${btn("events", "Журнал", "List")}${btn("settings", "О проекте", "Settings")}</div>` : ""}
+ ${project?.rights.snapshot ? btn("leave", "Покинуть проект", "LogOut") : project ? `<div class="block"><div class="hint">Управление</div>${btn("versions", "История версий", "History")}${btn("members", "Участники", "Users")}${btn("plugins", "Расширения", "Boxes")}${btn("usage", "Использование", "Activity")}${btn("events", "Журнал", "List")}${btn("settings", "О проекте", "Settings")}</div>` : ""}
  <div class="row me"><div class="avatar">${esc(me.user[0].toUpperCase())}</div><div class="grow cut">${esc(me.user)}<br><small>Mango Workspace</small></div>${mini("logout", "Выйти", "LogOut")}</div></aside>`;
 }
 function editor() {
-  return `<div class="card editor"><div class="tabs">${Object.keys(
+  return `<div class="card editor"><div class="tabs" role="tablist" aria-label="Файлы проекта">${Object.keys(
     project.files,
   )
     .map(
       (k) =>
-        `<button data-a="file" data-id="${esc(k)}" class="${path === k ? "selected" : ""}">${ico(k.endsWith(".py") ? "CodeXml" : "FileText")}${esc(k)}</button>`,
+        `<button role="tab" aria-selected="${k === path}" tabindex="${k === path ? 0 : -1}" data-a="file" data-id="${esc(k)}" class="${path === k ? "selected" : ""}">${ico(k.endsWith(".py") ? "CodeXml" : "FileText")}${esc(k)}</button>`,
     )
     .join(
       "",
     )}${writable() ? mini("add", "Создать файл", "Plus", "", "add") : ""}</div>
- <div class="code"><div class="nums"></div><textarea id="code" aria-label="Редактор файла" spellcheck="false" autocapitalize="off" autocomplete="off" ${writable() ? "" : "readonly"}></textarea></div>
- <div class="foot"><div class="row"><span id="line"></span><span class="muted">UTF-8</span></div><div class="row">${writable() ? mini("deleteFile", "Удалить файл", "Trash2") + btn("save", "Сохранить", "Check", "", "soft") : ""}${mini("plugins", "Инструменты файла", "Boxes")}</div></div></div>`;
+ <div class="code"><div class="nums" aria-hidden="true"></div><textarea id="code" aria-label="Редактор файла" spellcheck="false" autocapitalize="off" autocomplete="off" ${writable() ? "" : "readonly"}></textarea></div>
+ <div class="foot"><div class="row">${mini("navigate", "Поиск и редактор", "Search")}<span id="line"></span><span id="remaining" class="muted"></span></div><div class="row">${writable() ? mini("deleteFile", "Удалить файл", "Trash2") + btn("save", "Сохранить", "Check", "", "soft") : ""}${project.rights.snapshot ? "" : mini("plugins", "Инструменты файла", "Boxes")}</div></div></div>`;
 }
 function term() {
-  return `<section class="card terminal"><div class="spread top"><h3 class="row">${ico("Terminal")} Терминал</h3><div class="row"><small>${me.online ? "Docker · без сети" : "Исполнитель отключён"}</small>${mini("runner", "Как запустить", "Info")}</div></div><pre id="console"></pre>
- ${writable() && me.online ? `<form class="row" id="run"><b>❯</b><input name="command" aria-label="Команда" placeholder="python main.py" maxlength="4000" required autocomplete="off"><button title="Выполнить">${ico("Play")}</button></form>` : ""}</section>`;
+  const scripts = Object.keys(project.policy.scripts || {});
+  const command = scripts.length
+    ? '<select name="command" aria-label="Сценарий">' +
+      options(scripts) +
+      "</select>"
+    : '<input name="command" aria-label="Команда" placeholder="python main.py" maxlength="4000" required autocomplete="off">';
+  return `<section class="card terminal"><div class="spread top"><h3 class="row">${ico("Terminal")} Терминал</h3><div class="row"><small>${me.online ? "Docker · без сети" : "Исполнитель отключён"}</small>${writable() && me.online && project.rights.shell !== false ? mini("shellOptions", "Файлы и ввод", "Settings") : ""}${mini("runner", "Как запустить", "Info")}</div></div><pre id="console"></pre>
+ ${writable() && me.online && project.rights.shell !== false ? `<form class="row" id="run"><b>❯</b>${command}<button title="Выполнить">${ico("Play")}</button></form>` : ""}</section>`;
 }
+const modelLabel = (provider, model) =>
+  provider === "local"
+    ? me.names[provider]
+    : `${me.names[provider]} (${model})`;
 function assistant() {
   const offline = project.local_only?.includes(path);
-  return `<section class="card ai"><div class="top spread"><div class="row"><div class="symbol">${ico("Spark")}</div><div><h2>Помощник</h2><small>Контекст одного файла</small></div></div>${mini("models", "Подключение моделей", "SlidersHorizontal")}</div><div class="body" id="chat"></div>
+  return `<section class="card ai"><div class="top spread"><div class="row"><div class="symbol">${ico("Spark")}</div><div><h2>Помощник</h2><small id="audience">Видят все, включая будущих читателей</small></div></div>${writable() ? mini("context", "Состав запроса и приватность", "File") : ""}${mini("history", "Поиск по заданиям", "Search")}${mini("models", "Подключение моделей", "SlidersHorizontal")}</div><div class="body" id="chat"></div>
  ${
    writable()
      ? `<form class="ask stack" id="ask"><div class="context">${ico("File")}<span class="cut">${esc(path)} · v${project.rev}</span></div>
        ${offline ? '<small class="warn">Конфиденциально · только локальный анализ</small>' : ""}
-       <textarea name="question" maxlength="4000" placeholder="Задайте вопрос о файле…" aria-label="Вопрос" required></textarea><div class="spread"><select name="provider" aria-label="Модель">${Object.keys(
+       <textarea name="question" maxlength="4000" placeholder="Задайте вопрос о файле…" aria-label="Вопрос" required></textarea><div role="alert" id="secret" hidden>Похоже на ключ. Удалите его до отправки.</div><small id="site"></small><div class="spread"><select name="provider" aria-label="Модель">${Object.keys(
          me.providers,
        )
-         .filter((k) => offline ? k === "local" : owner() || ["local", "ollama"].includes(k))
+         .filter(
+           (k) =>
+             k === "local" ||
+             (!offline && (k === "ollama"
+               ? project.rights.ollama !== false
+               : owner() && project.policy.cloud !== false)),
+         )
          .map(
            (k) =>
-             `<option value="${k}" ${selected === k ? "selected" : ""}>${esc(me.names[k])}</option>`,
+             `<option value="${k}" ${selected === k ? "selected" : ""}>${esc(modelLabel(k, me.providers[k]))}</option>`,
          )
          .join(
            "",
-         )}</select><button title="Отправить" class="primary">${ico("Send")}</button></div></form>`
+         )}</select><button type="submit" title="Отправить" class="primary">${ico("Send")}</button></div></form>`
      : '<div class="foot">Режим чтения</div>'
  }</section>`;
 }
@@ -187,7 +210,7 @@ function render() {
     return;
   }
   app.innerHTML = `<div class="frame">${sidebar()}<div class="center"><header><div class="row tools">${mini("menu", "Меню", "Menu", "", "flat mobile")}<div class="title"><h1 class="cut">${esc(project.title)}</h1><div class="minor">${ico("Branch")} Версия ${project.rev} · ${roles[project.role]}</div></div></div>
- <div class="row"><span class="capsule narrowhide">${ico("ShieldCheck")} Рабочая копия</span>${mini("reload", "Обновить", "RefreshCw")}${mini("members", "Доступ", "UserPlus")}${btn("export", "Экспорт", "Download", "", "primary")}</div></header>
+ <div class="row"><span class="capsule narrowhide">${ico("ShieldCheck")} Рабочая копия</span>${mini("reload", "Обновить", "RefreshCw")}${project.rights.snapshot ? "" : mini("members", "Доступ", "UserPlus")}${project.rights.snapshot || project.rights.archive === false ? "" : btn("export", "Экспорт", "Download", "", "primary")}</div></header>
  <div class="grid ${tab}"><div class="column">${editor()}${term()}</div>${assistant()}</div>
  <div class="status spread"><div class="row">${ico("Lock")} Исходная папка не подключена</div><div class="row">${ico("Clock3")} Сохранено ${stamp(project.updated)}</div></div>
  <div class="mobiletabs">${[
@@ -200,9 +223,17 @@ function render() {
    )
    .join("")}</div></div></div>`;
   $("#code").value = project.files[path];
+  initEditor();
   sync();
   $("#code").onscroll = (e) => ($(".nums").scrollTop = e.target.scrollTop);
   $(".tabs .selected")?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  for (const button of document.querySelectorAll(
+    ".mobiletabs [data-id]:not([data-id=source])",
+  ))
+    button.insertAdjacentHTML(
+      "beforeend",
+      '<span class="job-status" aria-live="polite"></span>',
+    );
   renderJobs();
 }
 function sync() {
@@ -221,7 +252,10 @@ function sync() {
     code.value.slice(0, code.selectionStart).split("\n").length +
     (dirty() ? " · Изменено" : "");
   const save = $("[data-a=save]");
-  if (save) save.disabled = !dirty();
+  const left = 262144 - byteSize(endings(code.value, project.files[path]));
+  $("#remaining").textContent =
+    "UTF-8 · " + left.toLocaleString("ru-RU") + " Б";
+  if (save) save.disabled = !dirty() || left < 0;
 }
 const statusText = {
   queued: "В очереди",
@@ -231,10 +265,56 @@ const statusText = {
   expired: "Истекло время",
   cancelled: "Отменено",
 };
-const codeBlock = (text) =>
-  text.match(
-    /(?:^|\n)\x60\x60\x60[^\n]*\n([\s\S]*?)\n\x60\x60\x60(?:\s|$)/,
-  )?.[1];
+const unreadJobs = new Set();
+const compact = matchMedia("(max-width: 760px)");
+compact.addEventListener("change", () => {
+  if (project) updateJobTabs();
+});
+function updateJobTabs() {
+  for (const kind of ["shell", "chat"]) {
+    const badge = $('.mobiletabs [data-id="' + kind + '"] .job-status');
+    const job = historyRows.find(
+      (j) => j.kind === kind && (kind === "shell" || j.path === path),
+    );
+    if (job && !focusMode && (!compact.matches || tab === kind))
+      unreadJobs.delete(job.id);
+    const status =
+      job && (inProgress(job) || unreadJobs.has(job.id)) ? job.status : "";
+    if (badge.dataset.status === status) continue;
+    badge.dataset.status = status;
+    badge.title = statusText[status] || "";
+    const icon =
+      status === "done"
+        ? "Check"
+        : status && inProgress(job)
+          ? "Clock3"
+          : "CircleAlert";
+    badge.innerHTML = status
+      ? ico(icon) + '<span class="sr-only">' + esc(badge.title) + "</span>"
+      : "";
+  }
+}
+function updateHistory(jobs, initial = false) {
+  if (initial) unreadJobs.clear();
+  else {
+    const previous = new Map(historyRows.map((j) => [j.id, j]));
+    for (const id of unreadJobs)
+      if (!jobs.some((j) => j.id === id)) unreadJobs.delete(id);
+    for (const job of jobs) {
+      const old = previous.get(job.id);
+      if (inProgress(job) || (old && !inProgress(old))) continue;
+      // Fast local tasks may finish between two polls.
+      unreadJobs.add(job.id);
+      if (old && (job.kind === "shell" || job.path === path))
+        notice(
+          (job.kind === "shell" ? "Команда" : "Помощник") +
+            " · " +
+            statusText[job.status],
+        );
+    }
+  }
+  historyRows = jobs;
+}
 function jobTiming(j) {
   if (["queued", "running"].includes(j.status)) return `<small>С начала задачи: ${Math.max(0, Math.floor(Date.now()/1000-j.created))} с · первый ответ ещё не получен</small>`;
   if (!j.metrics) return "";
@@ -245,7 +325,12 @@ function jobTiming(j) {
 }
 function renderJobs() {
   if (!project) return;
+  updateJobTabs();
   const visible = [...historyRows].reverse();
+  const chat = $("#chat"),
+    top = chat.scrollTop;
+  const stay =
+    top + chat.clientHeight < chat.scrollHeight - 30 && chat.childElementCount;
   const stop = (j) =>
     ["queued", "running"].includes(j.status) &&
     (j.author === me.user || owner())
@@ -256,7 +341,7 @@ function renderJobs() {
     ? terms
         .map(
           (j) =>
-            `<b>❯ ${esc(j.prompt)}</b>  <small>v${j.rev}</small>\n${esc(j.answer || statusText[j.status])} ${stop(j)}`,
+            `<b>❯ ${esc(j.prompt)}</b>  <small>v${j.rev}</small>\n${esc(jobAnswer(j))} ${stop(j)}${j.details?.image ? btn("streams", "Потоки и среда", "", j.id) : ""}`,
         )
         .join("\n")
     : me.online
@@ -274,11 +359,11 @@ function renderJobs() {
     ? messages
         .map(
           (j) =>
-            `<div class="bubble mine multiline"><small>${esc(j.author)} · v${j.rev}</small>${esc(j.prompt)}</div><div class="bubble multiline"><small>${esc(me.names[j.provider])} · ${stamp(j.created)}</small>${esc(j.answer || statusText[j.status])}${jobTiming(j)}${stop(j)}${writable() && j.rev === project.rev && codeBlock(j.answer) !== undefined ? btn("proposal", "Сравнить с файлом", "Branch", j.id) : ""}</div>`,
+            `<div class="bubble mine multiline"><small>${esc(j.author)} · v${j.rev}</small>${esc(j.prompt)}</div><div class="bubble multiline"><small>${esc(modelLabel(j.provider, j.model))} · ${stamp(j.created)}</small>${esc(jobAnswer(j))}${jobTiming(j)}${stop(j)}${offer(j) ? btn("proposal", "Проверить правку", "Branch", j.id) : ""}${j.author === me.user && !["queued", "running"].includes(j.status) ? mini("erase", "Удалить диалог", "Trash2", j.id) : ""}</div>`,
         )
         .join("")
     : `<div class="intro">${ico("Spark", "stars")}<h2>Разберём файл?</h2><p>Локальная проверка находит функции, ошибки синтаксиса Python и заметки TODO без отправки кода в сеть.</p></div><div class="suggestions">${quick}${btn("plugins", "Все расширения", "Boxes")}</div>`;
-  $("#chat").scrollTop = messages.length ? $("#chat").scrollHeight : 0;
+  chat.scrollTop = stay ? top : messages.length ? chat.scrollHeight : 0;
 }
 async function reload(id = project?.id, next = path) {
   let tick = ++epoch;
@@ -293,17 +378,19 @@ async function reload(id = project?.id, next = path) {
   const [data, jobs] = id
     ? await Promise.all([
         api("/api/projects/" + id),
-        api("/api/projects/" + id + "/jobs"),
+        state.projects.find((p) => p.id === id).snapshot
+          ? []
+          : api("/api/projects/" + id + "/jobs"),
       ])
     : [null, []];
   if (epoch !== tick) return;
   if (id !== project?.id) {
-    clearProjectView();
-    next = null;
+    clearProjectView(true);
+    next = data?.policy.start;
   }
   me = state;
+  updateHistory(jobs, id !== project?.id);
   project = data;
-  historyRows = jobs;
   path =
     data &&
     (Object.hasOwn(data.files, next)
@@ -325,13 +412,16 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && project) refreshJobs().catch((err) => notice(err.message));
 });
 async function refreshJobs(tick = epoch) {
-  if (!project || tick !== epoch) return;
+  if (!project || project.rights.snapshot || tick !== epoch) return;
   const head = historyRows[0],
     seq = ++pollSequence;
-  const known = head ? head.id + "." + head.status : "empty";
+  // Refresh older entries too. Deletion or expiry need not change the newest row.
+  const known =
+    historyRows.length > 1 ? "" : head ? head.id + "." + head.status : "empty";
   const jobs = await api(url("/jobs?known=" + encodeURIComponent(known)));
   if (tick !== epoch || seq !== pollSequence || !jobs) return;
-  historyRows = jobs;
+  if (JSON.stringify(historyRows) === JSON.stringify(jobs)) return;
+  updateHistory(jobs);
   renderJobs();
 }
 async function compare(args, text, label, onApply) {
@@ -357,22 +447,101 @@ async function compare(args, text, label, onApply) {
     true,
   );
 }
-async function change(name, text) {
-  const id = project.id;
-  await api(url("/files"), { path: name, text, rev: project.rev }, "PUT");
+async function change(name, text, extra = {}) {
+  if (!allowSave()) return;
+  const id = project.id,
+    tick = epoch,
+    current = $("#code").value,
+    original = path;
+  const saved = await api(
+    url("/files"),
+    { path: name, text, rev: project.rev, ...extra },
+    "PUT",
+  );
+  if (tick !== epoch || path !== original) return;
+  if ($("#code").value !== current && name === path && text != null) {
+    project.files[path] = text;
+    project.rev = saved.rev;
+    sync();
+    notice(
+      "Сохранена версия " +
+        saved.rev +
+        ". Последующие правки остались в редакторе.",
+    );
+    return;
+  }
   modal.close();
   await reload(id, name);
   notice("Рабочая копия сохранена");
 }
+// Keep the input rules in sync with files.github and files.unpack.
+const maxZipBytes = 4 * 1024 ** 2;
+function repoError(value) {
+  const parts = value.split("/");
+  if (parts.length !== 2 || !parts[0] || !parts[1])
+    return "Укажите owner/repo без ссылки на GitHub.";
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/.test(parts[0]))
+    return "Имя владельца должно начинаться с латинской буквы или цифры. Допустим также дефис. Максимум 39 знаков.";
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$/.test(parts[1]))
+    return "Начните имя репозитория с латинской буквы или цифры. Далее допустимы также точка, дефис и подчёркивание. Максимум 100 знаков.";
+  return "";
+}
+function branchError(value) {
+  if (!value)
+    return "Укажите ветку, например feature/ui, или 40-значный идентификатор коммита.";
+  if (value.length > 65) return "Имя ветки не может быть длиннее 65 знаков.";
+  if (value.includes("..")) return "Уберите две точки подряд.";
+  for (const part of value.split("/")) {
+    if (!part)
+      return "Проверьте разделители «/». Пример имени ветки — feature/ui.";
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(part))
+      return "Начните каждую часть с латинской буквы или цифры. Далее допустимы также точка, дефис и подчёркивание.";
+    if (part.endsWith(".") || part.endsWith(".lock"))
+      return "Части имени ветки не могут заканчиваться на точку или .lock.";
+  }
+  return "";
+}
+function watchImportField(input, check) {
+  const hint = document.getElementById(input.getAttribute("aria-describedby"));
+  function validate() {
+    const error = check(input.value);
+    input.setCustomValidity(error);
+    input.setAttribute("aria-invalid", String(!!error));
+    hint.textContent = error;
+  }
+  input.oninput = input.oninvalid = validate;
+  if (input.type !== "file") input.onblur = validate;
+}
 function newProject(a) {
   const title =
     '<label>Название<input required maxlength="64" name="title" placeholder="Мой проект"></label>';
-  let fields =
+  const importField = (name, label, attrs) =>
+    '<div class="import-field">' +
+    field(
+      name,
+      label,
+      name === "branch" ? "main" : "",
+      attrs + ' required aria-describedby="' + name + 'Error"',
+    ) +
+    '<small class="danger" role="status" id="' +
+    name +
+    'Error"></small></div>';
+  const fields =
     a === "new"
       ? '<label>Шаблон<select name="template"><option value="python">Python · начало работы</option><option value="blank">Только README</option></select></label>'
       : a === "import"
-        ? '<label>Архив проекта<input name="file" type="file" accept=".zip" required></label>'
-        : '<label>Публичный репозиторий<input required name="repo" placeholder="owner/repo"></label><label>Ветка<input name="branch" value="main" required></label>';
+        ? importField("file", "Архив проекта", 'type="file" accept=".zip"') +
+          '<div id="zipInfo" role="status"></div>'
+        : importField(
+            "repo",
+            "Публичный репозиторий",
+            'placeholder="owner/repo"',
+          ) +
+          importField(
+            "branch",
+            "Ветка или 40-значный идентификатор коммита",
+            'placeholder="feature/ui"',
+          );
   dialog(
     {
       new: "Новый проект",
@@ -386,33 +555,60 @@ function newProject(a) {
         : '<p class="warn">Проверьте отсутствие секретов. Только текст UTF-8, до 300 файлов, 256 КиБ на файл и 2 МиБ в сумме. Размер ZIP до 4 МиБ.</p>'),
     "Создать копию",
     async (d) => {
-      const result =
-        a === "import"
-          ? await api(
-              "/api/import?title=" + encodeURIComponent(d.title),
-              d.file,
-            )
-          : await api(a === "new" ? "/api/projects" : "/api/github", d);
+      const form = $("#dialogForm"),
+        submit = form.querySelector("[type=submit]");
+      let result;
+      if (a === "import") {
+        if (d.file.size > maxZipBytes) throw Error("ZIP больше 4 МиБ");
+        submit.textContent = "Импортируем…";
+        form.elements.file.disabled = form.elements.title.disabled = true;
+        try {
+          result = await api(
+            "/api/import?title=" + encodeURIComponent(d.title),
+            d.file,
+          );
+        } finally {
+          submit.textContent = "Создать копию";
+          form.elements.file.disabled = form.elements.title.disabled = false;
+        }
+      } else
+        result = await api(a === "new" ? "/api/projects" : "/api/github", d);
+      if (!modal.open || !form.isConnected) return;
       modal.close();
       await reload(result.id);
     },
   );
+  const fieldsByName = $("#dialogForm").elements;
+  if (a === "github") {
+    watchImportField(fieldsByName.repo, repoError);
+    watchImportField(fieldsByName.branch, branchError);
+  } else if (a === "import") {
+    const file = fieldsByName.file;
+    const info = $("#zipInfo"),
+      button = $("#dialogForm [type=submit]");
+    watchImportField(file, () => {
+      const zip = file.files[0];
+      info.textContent = zip
+        ? zip.name + " · " + zip.size.toLocaleString("ru-RU") + " Б"
+        : "";
+      const tooLarge = zip && zip.size > maxZipBytes;
+      button.disabled = !!tooLarge;
+      file.form.querySelector("[role=alert]").textContent = "";
+      if (!zip) return "Выберите ZIP-архив.";
+      return tooLarge
+        ? "ZIP больше 4 МиБ. Выберите архив меньшего размера."
+        : "";
+    });
+  }
 }
 function versions() {
   dialog(
     "История версий",
-    `<p class="muted">Первая копия и последние 30 версий. Восстановление создаёт новую версию.</p>${project.versions.map((v) => `<div class="spread entry"><div><b>v${v.rev} · ${esc(v.note)}</b><small>${stamp(v.ts)} · ${esc(v.author)}</small></div>${v.rev !== project.rev ? btn("compare", "Сравнить", "Branch", v.rev) : '<span class="capsule">Сейчас</span>'}</div>`).join("")}`,
+    `<p class="muted">Первая копия, до 5 меток и последние 30 версий. Восстановление создаёт новую версию.</p>${btn("versionTools", "Действия с версиями", "Branch")}${project.versions.map((v) => `<div class="spread entry"><div><b>v${v.rev} · ${esc(v.label || v.note)}</b><small>${stamp(v.ts)} · ${esc(v.author)}</small></div>${v.rev !== project.rev ? btn("compare", "Сравнить", "Branch", v.rev) : '<span class="capsule">Сейчас</span>'}</div>`).join("")}`,
   );
 }
 function members() {
-  dialog(
-    "Участники",
-    `<p class="muted">Чтение включает экспорт, ответы и журнал. Редакторы могут выполнять команды, передавать файл настроенному серверу Ollama и тратить общий лимит.</p>
- <div class="entry">${esc(project.owner)} · Владелец</div>${project.members.map((m) => `<div class="entry spread"><div>${esc(m.name)} · ${roles[m.role]}</div>${owner() ? btn("remove", "Отозвать", "X", m.name) : ""}</div>`).join("")}
- ${owner() ? '<label>Существующий логин<input name="name" required maxlength="40"></label><label>Права<select name="role"><option value="read">Только чтение</option><option value="edit">Редактор</option></select></label>' : ""}`,
-    owner() ? "Сохранить доступ" : "",
-    (d) => access(d),
-  );
+  memberDialog();
 }
 async function access(d) {
   await api(url("/members"), d);
@@ -424,12 +620,12 @@ function plugins() {
   const enabled = JSON.parse(project.tools);
   dialog(
     "Расширения",
-    `<p class="muted">Встроенные инструменты работают на сервере без внешних запросов. Владелец выбирает набор для всего проекта.</p>${Object.entries(
+    `<p class="muted">Встроенные инструменты работают на сервере без внешних запросов. Владелец выбирает набор для всего проекта.</p>${enabled.includes("review") ? btn("checks", "Проверить проект", "ShieldCheck") : ""}${Object.entries(
       me.plugins,
     )
       .map(
         ([k, v]) =>
-          `<div class="entry spread"><h3>${esc(v)}</h3><div class="row">${enabled.includes(k) ? btn("tool", "Запуск", "Play", k, "soft") : ""}${owner() ? btn("toggle", enabled.includes(k) ? "Выключить" : "Включить", "", k) : ""}</div></div>`,
+          `<div class="entry spread"><h3>${esc(v)}</h3><div class="row">${enabled.includes(k) ? btn("tool", "Запуск", "Play", k, "soft") : ""}${owner() || project.rights.tools ? btn("toggle", enabled.includes(k) ? "Выключить" : "Включить", "", k) : ""}</div></div>`,
       )
       .join("")}`,
   );
@@ -437,7 +633,7 @@ function plugins() {
 function usage() {
   dialog(
     "Использование за сутки",
-    `<p>${owner() ? `${project.today} из ${me.limit} задач владельца по всем проектам. Облачные запросы · ${project.cloudToday} из ${me.cloudLimit}.` : ""} Обновление в 00:00 UTC.</p>
+    `<p>${owner() ? `${project.today} из ${me.limit} задач владельца по всем проектам. Облачные запросы · ${project.cloudToday} из ${me.cloudLimit}.` : ""} Обновление в 00:00 UTC, ${quotaClock()}.</p>${(project.byProject || []).map((p) => `<small>${esc(p.title || "Удалённые проекты")} · ${p.requests}</small>`).join("")}
  ${project.usage.map((u) => `<div class="entry"><h3>${esc(me.names[u.provider] || "Терминал")} · ${esc(u.model)}</h3><p>Задач: ${u.requests} · Вход: ${u.input ?? "—"} · Выход: ${u.output ?? "—"}</p><small>${u.priced ? `По ${u.priced} из ${u.requests} запросов: $${Number(u.cost).toFixed(5)}` : "Стоимость не сообщена"}</small></div>`).join("") || "В этом проекте пока нет задач."}
  <p class="muted">Показаны известные токены и расходы модели в долларах США. Учитываются также попытки, отмены и локальные команды. Электричество и сервер не включены.</p>
  ${btn("aiActivity", "Журнал запросов ИИ", "Spark", "", "soft")}`,
@@ -507,18 +703,20 @@ async function act(a, id) {
   if (a === "tab") {
     tab = id;
     $(".grid").className = "grid " + id;
+    updateJobTabs();
     document
       .querySelectorAll(".mobiletabs button")
       .forEach((b) => b.classList.toggle("active", b.dataset.id === id));
     return;
   }
   if (a === "file") {
+    remember();
     path = id;
     toolResult = null;
     render();
     return;
   }
-  if (a === "save") return change(path, $("#code").value);
+  if (a === "save") return saveFile();
   if (a === "deleteFile") {
     if (Object.keys(project.files).length === 1)
       throw Error("В проекте должен остаться хотя бы один файл");
@@ -539,7 +737,7 @@ async function act(a, id) {
     );
   if (a === "export") {
     if (dirty()) throw Error("Сначала сохраните файл");
-    location.assign(url("/export"));
+    location.assign(url("/export?rev=" + project.rev));
     return;
   }
   if (a === "versions") return versions();
@@ -578,12 +776,12 @@ async function act(a, id) {
     return dialog(me.plugins[id], `<pre>${esc(t.answer)}</pre>`);
   }
   if (a === "proposal")
-    return proposal(codeBlock(historyRows.find((j) => j.id === id).answer));
+    return modelProposal(historyRows.find((j) => j.id === id));
   if (a === "usage" || a === "events") {
     const tick = epoch;
     const stats = await api(url());
     if (tick !== epoch) return;
-    for (const key of ["usage", "today", "cloudToday", "events"])
+    for (const key of ["byProject", "usage", "today", "cloudToday", "events"])
       project[key] = stats[key];
     if (a === "usage") return usage();
   }
@@ -607,11 +805,7 @@ async function act(a, id) {
     await api(url("/jobs/" + id + "/cancel"), {});
     return refreshJobs();
   }
-  if (a === "settings")
-    return dialog(
-      "О проекте",
-      `<h2>${esc(project.title)}</h2><p class="muted">Источник · ${esc(project.source)}<br>Файлов · ${Object.keys(project.files).length}</p><p>Экспортируйте копию в новую папку для Mango IDE. В архив входят только файлы текущей версии. Для сравнения с исходниками используйте bridge.py из комплекта.</p>${btn("export", "Скачать ZIP", "Download")}${owner() ? btn("destroy", "Удалить проект", "Trash2", "", "danger") : ""}`,
-    );
+  if (a === "settings") return projectDialog();
   if (a === "destroy")
     return dialog(
       "Удалить проект",
@@ -623,6 +817,7 @@ async function act(a, id) {
         await reload(null);
       },
     );
+  return workbench(a, id);
 }
 async function proposal(text) {
   if (dirty()) return notice("Сохраните файл перед сравнением");
@@ -630,32 +825,46 @@ async function proposal(text) {
     version = project.rev,
     pid = project.id;
   return compare({ path, text }, path, "Предложенные изменения", async () => {
-    if (project.id !== pid || version !== project.rev || original !== path)
+    if (
+      project.id !== pid ||
+      version !== project.rev ||
+      original !== path ||
+      dirty()
+    )
       throw Error("Проект изменился");
     await change(original, text);
   });
 }
-async function task(form, d) {
+async function task(form, d, options = {}, approved = false) {
   if (dirty()) throw Error("Сначала сохраните файл");
   if (active() || askPending)
     throw Error("Дождитесь ответа или отмените текущее задание");
   const shell = form.id === "run";
   const provider = shell ? "shell" : d.provider,
+    model = shell || provider === "local" ? undefined : me.providers[provider],
     question = shell ? d.command : d.question;
   if (!question.trim()) throw Error("Введите текст");
   const tick = epoch;
-  const data = { provider, question, path, rev: project.rev, confirm: true };
-  if (shell && !confirm(`Выполнить в одноразовом контейнере без сети?\n${question}\nВывод видят участники проекта.`))
+  const data = { ...options, provider, question, path, rev: project.rev, confirm: true };
+  if (shell && !approved && !confirm(`Выполнить в одноразовом контейнере без сети?\n${question}\nВывод видят участники проекта.`))
     return;
   if (!shell && provider !== "local") {
-    data.model = me.providers[provider];
+    if (project.local_only?.includes(path) || data.paths?.some((key) => project.local_only?.includes(key)))
+      throw Error("Конфиденциальный файл. Выберите локальный анализ.");
+    if (approved) {
+      if (!data.previewHash || !model || !data.recipient ||
+          data.model !== model || data.recipient !== me.recipients?.[provider])
+        throw Error("Выбор изменился. Проверьте запрос заново.");
+      return sendTask(form, data, tick);
+    }
+    data.model = model;
     data.recipient = me.recipients?.[provider];
     if (!data.model || !data.recipient)
       throw Error("Обновите страницу и выберите доступную модель");
     const current = () => tick === epoch && path === data.path && project?.rev === data.rev &&
       form.isConnected && !dirty() && form.elements.question.value === data.question &&
       form.elements.provider.value === provider && me.providers[provider] === data.model &&
-      me.recipients[provider] === data.recipient;
+      me.recipients?.[provider] === data.recipient;
     const preview = await api(url("/ask-preview"), { ...data, confirm: false });
     if (!current() || modal.open) return;
     dialog(
@@ -702,6 +911,14 @@ async function task(form, d) {
 }
 async function sendTask(form, data, tick) {
   if (askPending || active()) throw Error("Дождитесь завершения задания");
+  const key = project.id + JSON.stringify(data);
+  data.requestId =
+    retries.get(key) ||
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+      n.toString(16).padStart(2, "0"),
+    ).join("");
+  retries.set(key, data.requestId);
+  const draft = draftKey();
   askPending = true;
   try {
     const op = api(url("/ask"), data);
@@ -709,15 +926,24 @@ async function sendTask(form, data, tick) {
       if (tick === epoch) refreshJobs(tick).catch(() => {});
     }, 1500);
     try {
-      await op;
+      const result = await op;
+      retries.delete(key);
+      if (data.visibility === "once" && tick === epoch)
+        dialog(
+          "Разовый ответ",
+          `<pre>${esc(result.answer || statusText[result.status])}</pre>`,
+        );
     } finally {
       clearInterval(poll);
     }
     if (tick !== epoch) return;
     const input = form.querySelector("input,textarea");
-    if (input.value === data.question) input.value = "";
+    if (input?.value === data.question) input.value = "";
+    if (data.provider !== "shell" && drafts.get(draft) === data.question)
+      drafts.delete(draft);
   } finally {
     askPending = false;
+    guardQuestion();
     if (tick === epoch) {
       await refreshJobs(tick);
       clearInterval(watch);
@@ -754,11 +980,12 @@ document.addEventListener("submit", async (e) => {
     } else if (f.id === "dialogForm") await modalAction?.(d);
     else await task(f, d);
   } catch (err) {
-    const issue = f.querySelector("[role=alert]");
+    const issue = f.querySelector("[role=alert]:not(#secret)");
     if (issue) issue.textContent = err.message;
     else notice(err.message);
   } finally {
     button.disabled = false;
+    if (f.id === "ask") guardQuestion();
   }
 });
 document.addEventListener("input", (e) => {
@@ -776,7 +1003,8 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (writable() && dirty()) $("[data-a=save]").click();
   }
-  if (e.target.id === "code" && e.key === "Tab" && writable()) {
+  if (editorKey(e)) return;
+  if (e.target.id === "code" && e.key === "Tab" && writable() && !e.shiftKey) {
     e.preventDefault();
     e.target.setRangeText(
       "    ",

@@ -7,7 +7,7 @@ import manage
 import os
 from urllib.parse import urlsplit
 from typing import Literal
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, Query
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
@@ -26,7 +26,7 @@ async def snapshots():
     while True:
         await asyncio.sleep(600)
         try:
-            await run_in_threadpool(manage.auto_backup)
+            await run_in_threadpool(manage.maintenance)
         except Exception:
             logging.error(
                 "Ошибка резервного копирования. Проверьте свободное место и каталог backups."
@@ -152,10 +152,18 @@ def me(req: Request):
             name,
             name,
         )
+        for item in projects:
+            saved=c.execute("SELECT pin FROM personal WHERE project=? AND name=?",(item["id"],name)).fetchone()
+            item["pin"]=bool(saved and saved[0])
+            item["archived"]=bool(s.policy(c,item["id"]).get("archived"))
+            item["snapshot"]=bool(s.permissions(c,item["id"],name).get("snapshot"))
+        projects.sort(key=lambda item:(item["archived"],not item["pin"]))
         providers, online = assist.providers(c, name)
         return dict(
             cloudLimit=int(os.getenv("DAILY_CLOUD_TASKS", "10")),
             user=name,
+            site=os.getenv("OLLAMA_LOCATION","Расположение не указано"),
+            retention={k:os.getenv(k.upper()+"_RETENTION","Срок хранения неизвестен")+" · проверено "+os.getenv(k.upper()+"_REVIEWED","дата неизвестна") for k in providers},
             projects=projects,
             providers=providers,
             recipients={k: assist.recipient(k) for k in providers if k != "local"},
@@ -218,19 +226,27 @@ P = "/api/projects/{pid}"
 @app.get(P)
 def project(req: Request, pid: str):
     with s.db() as c:
-        p = s.role(c, s.user(c, req), pid)
+        user = s.user(c, req)
+        p = s.role(c,user,pid,"snapshot")
+        rights=s.permissions(c,pid,user)
+        if rights.get("snapshot"):
+            return dict(**dict(p),files=s.read(c,pid,p["rev"]),rights=rights,versions=[],members=[],events=[],usage=[],policy={})
         start = s.now() // 86400 * 86400
         data = s.read(c, pid, p["rev"])
+        config = s.policy(c,pid)
         return dict(
-            **dict(p),
+            **dict(p),rights=rights,policy=config,
+            personal=dict(c.execute("SELECT note,pin FROM personal WHERE project=? AND name=?",(pid,user)).fetchone() or {}),
+            byProject=rows(c, """SELECT u.project,p.title,count(*) requests FROM usage u LEFT JOIN projects p ON p.id=u.project AND p.owner=u.owner
+                         WHERE u.owner=? AND u.ts>=? GROUP BY u.project""",user,start) if p["role"]=="owner" else [],
             files=data,
-            local_only=[key for key in data if privacy.local_only(key)],
+            local_only=[key for key in data if assist.restricted(key, config)],
             versions=rows(
                 c,
-                "SELECT rev,ts,author,note FROM versions WHERE project=? ORDER BY rev DESC",
+                "SELECT v.rev,v.ts,v.author,v.note,m.label FROM versions v LEFT JOIN marks m ON m.project=v.project AND m.rev=v.rev WHERE v.project=? ORDER BY v.rev DESC",
                 pid,
             ),
-            members=rows(c, "SELECT name,role FROM members WHERE project=?", pid),
+            members=[dict(m,rights=s.permissions(c,pid,m["name"]) if p["role"]=="owner" else {}) for m in rows(c,"SELECT name,role FROM members WHERE project=?",pid)],
             events=rows(
                 c,
                 "SELECT ts,author,note FROM events WHERE project=? ORDER BY id DESC LIMIT 60",
@@ -255,10 +271,18 @@ def project(req: Request, pid: str):
 
 
 @app.get(P + "/export")
-def export(req: Request, pid: str):
+def export(req: Request, pid: str, rev:int | None=Query(None,gt=0,lt=2**31), paths:list[str] | None=Query(None)):
     with s.db() as c:
-        rev = s.role(c, s.user(c, req), pid)["rev"]
+        user=s.user(c,req)
+        head=s.role(c,user,pid)["rev"]
+        rev=rev or head
+        if not s.permissions(c,pid,user).get("archive",True):
+            s.error("Выгрузка архива отключена",403)
         data = s.read(c, pid, rev)
+        if paths is not None:
+            if not set(paths)<=data.keys():
+                s.error("Нет выбранного файла",404)
+            data={k:data[k] for k in paths}
     return Response(
         files.pack(data),
         media_type="application/zip",
@@ -280,6 +304,9 @@ class Edit(Input):
 
 
 class Change(Edit):
+    note:str=Field(default="",max_length=250)
+    job:str|None=None
+    createOnly:bool=False
     path: str = Field(min_length=1, max_length=240)
     text: str | None = None
 
@@ -291,6 +318,13 @@ def change(req: Request, pid: str, d: Change):
         s.role(c, user, pid, "edit", d.rev)
         data = s.read(c, pid, d.rev)
         files.path(d.path)
+        s.editable(c,pid,user,[d.path])
+        files.check_secrets(d.note)
+        if d.createOnly and d.path in data:
+            s.error("Файл уже существует",409)
+        suffix = proposal_source(c,pid,user,d.job,d.rev) if d.job else ""
+        if d.note:
+            suffix+=" · "+d.note
         if d.text is None:
             if d.path not in data:
                 s.error("Файл не найден", 404)
@@ -306,12 +340,13 @@ def change(req: Request, pid: str, d: Change):
                 user,
                 d.rev,
                 data,
-                ("Удалён " if d.text is None else "Сохранён ") + d.path,
+                ("Удалён " if d.text is None else "Сохранён ") + d.path + suffix,
             )
         )
 
 
 class Restore(Edit):
+    path:str|None=None
     target: int = Field(gt=0, lt=2**31)
 
 
@@ -320,14 +355,19 @@ def restore(req: Request, pid: str, d: Restore):
     with s.db(True) as c:
         user = s.user(c, req)
         s.role(c, user, pid, "owner", d.rev)
+        source=s.read(c,pid,d.target)
+        if d.path:
+            if d.path not in source:
+                s.error("Файл отсутствует",404)
+            source={**s.read(c,pid,d.rev),d.path:source[d.path]}
         return dict(
             rev=s.save(
                 c,
                 pid,
                 user,
                 d.rev,
-                s.read(c, pid, d.target),
-                f"Возврат к версии {d.target}",
+                source,
+                f"Возврат к версии {d.target}" + (" · "+d.path if d.path else ""),
             )
         )
 
@@ -350,6 +390,22 @@ def delete(req: Request, pid: str, d: Delete):
 class Member(Input):
     name: str = Field(min_length=2, max_length=40)
     role: Literal["read", "edit", "remove"]
+    shell: bool = True
+    ollama: bool = True
+    folder: str = Field(default="", max_length=240)
+    archive: bool = True
+    snapshot: bool = False
+    tools: bool = False
+    future: bool = False
+    limit: int | None = Field(default=None,ge=0,le=1000000)
+
+
+def revoke(c,pid,name):
+    c.execute("DELETE FROM members WHERE project=? AND name=?", (pid,name))
+    c.execute(
+        "UPDATE jobs SET status='cancelled',answer='',lease=NULL WHERE project=? AND author=? AND status IN ('running','queued')",
+        (pid, name),
+    )
 
 
 @app.post(P + "/members")
@@ -357,21 +413,70 @@ def members(req: Request, pid: str, d: Member):
     with s.db(True) as c:
         user = s.user(c, req)
         s.role(c, user, pid, "owner")
-        if (
-            user == d.name
-            or not c.execute("SELECT 1 FROM users WHERE name=?", (d.name,)).fetchone()
-        ):
+        if user==d.name or not c.execute("SELECT 1 FROM users WHERE name=?", (d.name,)).fetchone():
             s.error("Укажите другого зарегистрированного участника")
-        c.execute("DELETE FROM members WHERE project=? AND name=?", (pid, d.name))
+        if d.snapshot and d.role!="read":
+            s.error("Текущий снимок доступен только для чтения")
+        if d.folder:
+            files.path(d.folder)
+            files.check_secrets(d.folder)
+        old=s.permissions(c,pid,d.name)
+        revoke(c,pid,d.name)
         if d.role != "remove":
             c.execute("INSERT INTO members VALUES(?,?,?)", (pid, d.name, d.role))
-        if d.role != "edit":
-            c.execute(
-                "UPDATE jobs SET status='cancelled',lease=NULL WHERE project=? AND author=? AND status IN ('running','queued')",
-                (pid, d.name),
-            )
+            rules=d.model_dump(exclude={"role","name"})
+            if d.future:
+                rules["since"]=old.get("since", c.execute("SELECT value FROM task_counter WHERE id=1").fetchone()[0])
+            c.execute("INSERT INTO permissions VALUES(?,?,?)",(pid,d.name,json.dumps(rules)))
         s.audit(c, pid, user, f"Доступ · {d.name} · {d.role}")
     return {"ok": True}
+
+
+@app.post(P + "/leave")
+def leave(req: Request,pid:str):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        p=s.role(c,user,pid,"snapshot")
+        if p["role"]=="owner":
+            s.error("Владелец не может выйти из проекта",403)
+        revoke(c,pid,user)
+        s.audit(c,pid,user,"Выход из проекта")
+    return {"ok":True}
+
+
+class Policy(Input):
+    days:int = Field(default=0, ge=0, le=3650)
+    blocked:list[str] = Field(default_factory=list,max_length=100)
+    cloud:bool=True
+    runtime:Literal["","runsc","kata","kata-runtime"]=""
+    scripts:dict[str,str]=Field(default_factory=dict,max_length=20)
+    reserve:int = Field(default=0,ge=0,le=1000000)
+
+
+@app.post(P+"/policy")
+def policy(req:Request,pid:str,d:Policy):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        s.role(c,user,pid,"owner")
+        for name in d.blocked:
+            files.path(name)
+            files.check_secrets(name)
+        for key,cmd in d.scripts.items():
+            if not key.strip() or len(key)>60 or not cmd.strip() or len(cmd)>4000:
+                s.error("Проверьте название и текст сценария")
+            files.check_secrets(key)
+            files.check_secrets(cmd)
+        config=s.policy(c,pid)
+        if {"scripts","runtime"} & d.model_fields_set:
+            c.execute("""UPDATE jobs SET status='cancelled',answer='Изменены настройки терминала',lease=NULL
+                WHERE project=? AND provider='shell' AND status IN ('queued','running')""",(pid,))
+        config.update(d.model_dump(exclude_unset=True))
+        c.execute("INSERT OR REPLACE INTO policies VALUES(?,?)",(pid,json.dumps(config)))
+        c.execute("""UPDATE jobs SET status='cancelled',answer='Изменены правила обработки',lease=NULL
+            WHERE project=? AND provider NOT IN ('local','shell') AND status IN ('queued','running')""",(pid,))
+        assist.expire(c)
+        s.audit(c,pid,user,"Правила обработки обновлены")
+    return {"ok":True}
 
 
 class Plugin(Input):
@@ -383,7 +488,9 @@ class Plugin(Input):
 def plugin(req: Request, pid: str, d: Plugin):
     with s.db(True) as c:
         user = s.user(c, req)
-        p = s.role(c, user, pid, "owner")
+        p = s.role(c, user, pid, "edit")
+        if p["role"]!="owner" and not s.permissions(c,pid,user).get("tools"):
+            s.error("Нет прав на настройку",403)
         if d.key not in assist.PLUGINS:
             s.error("Нет расширения")
         keys = set(json.loads(p["tools"]))
@@ -425,33 +532,54 @@ def tool(req: Request, pid: str, d: Tool):
 @app.get(P + "/ai-activity")
 def ai_activity(req: Request, pid: str):
     with s.db(True) as c:
-        s.role(c, s.user(c, req), pid)
+        user = s.user(c, req)
+        s.role(c, user, pid)
         assist.expire(c)
+        since = s.permissions(c, pid, user).get("since", 0)
         return rows(
             c,
-            "SELECT id,provider,model,status,created FROM jobs WHERE project=? AND kind='chat' ORDER BY rowid DESC LIMIT 40",
-            pid,
+            """SELECT j.id,j.provider,j.model,j.status,j.created FROM jobs j
+                LEFT JOIN extras e ON e.job=j.id WHERE j.project=? AND j.kind='chat'
+                AND j.rowid>? AND (j.author=? OR coalesce(e.visibility,'team')='team')
+                ORDER BY j.rowid DESC LIMIT 40""",pid,since,user
         )
 
 
 @app.get(P + "/jobs")
 def jobs(req: Request, pid: str, known: str = ""):
     with s.db(True) as c:
-        s.role(c, s.user(c, req), pid)
+        user=s.user(c,req)
+        s.role(c,user,pid)
         assist.expire(c)
-        if known:
-            # Only the newest job can be active in a project.
-            head = c.execute(
-                "SELECT id,status FROM jobs WHERE project=? ORDER BY rowid DESC LIMIT 1",
-                (pid,),
-            ).fetchone()
+        since=s.permissions(c,pid,user).get("since",0)
+        query=""" FROM jobs j LEFT JOIN extras e ON e.job=j.id
+                 WHERE j.project=? AND j.rowid>? AND (j.author=? OR coalesce(e.visibility,'team')='team')
+                 ORDER BY j.rowid DESC LIMIT 40"""
+        args=(pid,since,user)
+        if known and not known.endswith(".queued"):
+            head=c.execute("SELECT id,status"+query,args).fetchone()
             if known == (head["id"] + "." + head["status"] if head else "empty"):
                 return None
-        return rows(
-            c,
-            "SELECT id,rev,path,kind,prompt,provider,model,status,answer,author,created,(SELECT value FROM job_metrics WHERE job_metrics.id=jobs.id) AS metrics FROM jobs WHERE project=? ORDER BY rowid DESC LIMIT 40",
-            pid,
-        )
+        result=rows(c,"""SELECT j.id,j.rev,j.path,j.kind,j.prompt,j.provider,j.model,j.status,j.answer,j.author,
+                j.created,j.updated,(SELECT value FROM job_metrics WHERE job_metrics.id=j.id) AS metrics,e.details,e.visibility,CASE WHEN j.status='queued' THEN
+                (SELECT count(*) FROM jobs q WHERE q.status='queued' AND q.rowid<j.rowid) END ahead"""+query,*args)
+        for job in result:
+            job["details"]=json.loads(job["details"] or "{}")
+            if any(files.SECRET.search(job[k]) for k in ("prompt","answer","path")):
+                job.update(prompt="",answer="Содержимое скрыто. Обнаружен возможный ключ.",path="",details={})
+        return result
+
+
+@app.post(P + "/jobs/{jid}/erase")
+def erase(req:Request,pid:str,jid:str):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        s.role(c,user,pid)
+        if not c.execute("""DELETE FROM jobs WHERE project=? AND id=? AND author=? AND kind='chat'
+            AND status NOT IN ('queued','running')""",(pid,jid,user)).rowcount:
+            s.error("Доступно автору завершённого диалога",403)
+        s.audit(c,pid,user,"Диалог удалён")
+    return {"ok":True}
 
 
 @app.post(P + "/jobs/{jid}/cancel")
@@ -460,7 +588,7 @@ def cancel(req: Request, pid: str, jid: str):
         user = s.user(c, req)
         p = s.role(c, user, pid, "edit")
         if not c.execute(
-            "UPDATE jobs SET status='cancelled',lease=NULL WHERE project=? AND id=? AND (author=? OR ?=1) AND status IN ('queued','running')",
+            "UPDATE jobs SET status='cancelled',answer='Отменено участником',lease=NULL WHERE project=? AND id=? AND (author=? OR ?=1) AND status IN ('queued','running')",
             (pid, jid, user, int(p["role"] == "owner")),
         ).rowcount:
             s.error("Уже завершено или нет доступа", 409)
@@ -485,11 +613,29 @@ class Task(Edit):
     recipient: str | None = Field(default=None, min_length=1, max_length=512)
     mask_contacts: bool | None = Field(default=None, strict=True)
     preview_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    requestId: str | None = Field(default=None,pattern=r"^[a-zA-Z0-9_-]{16,80}$")
+    visibility: Literal["team","private","once"]="team"
+    paths: list[str] | None = Field(default=None,max_length=300)
+    start:int | None = Field(default=None,gt=0,le=262145)
+    end:int | None = Field(default=None,gt=0,le=262145)
+    base:int | None = Field(default=None,gt=0,lt=2**31)
+    context:int = Field(default=3,ge=0,le=10)
+    signatures:bool=False
+    alias:bool=False
+    names:list[str]=Field(default_factory=list,max_length=20)
+    mask:bool=False
+    hints:bool=False
+    language:Literal["ru","en"]="ru"
+    output:int=Field(default=768,ge=1,le=4096)
+    stdin:str=Field(default="",max_length=8192)
+    previewHash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 def network_request(c, user, p, d, model):
-    if privacy.local_only(d.path):
+    if assist.restricted(d.path, s.policy(c, p["id"])):
         s.error("Конфиденциальный файл. Выберите локальный анализ.", 403)
+    if not d.recipient or d.model != model or d.recipient != assist.recipient(d.provider):
+        s.error("Проверьте получателя и модель. Подтвердите передачу заново.", 409)
     body = s.read(c, p["id"], d.rev).get(d.path)
     if body is None:
         s.error("Файл отсутствует", 404)
@@ -497,8 +643,6 @@ def network_request(c, user, p, d, model):
         s.error("Выберите файл до 30 000 символов")
     for field in (d.path, body, d.question):
         files.check_secrets(field)
-    if not d.recipient or d.model != model or d.recipient != assist.recipient(d.provider):
-        s.error("Проверьте получателя и модель. Обновите страницу и подтвердите передачу заново.", 409)
     return body, assist.transfer_preview(user, p["id"], d, body)
 
 
@@ -508,8 +652,10 @@ def ask_preview(req: Request, pid: str, d: Task):
     with s.db() as c:
         user = s.user(c, req)
         p = s.role(c, user, pid, "edit", d.rev)
-        if d.provider in assist.CLOUD and p["role"] != "owner":
+        if d.provider in assist.CLOUD and (p["role"] != "owner" or not s.policy(c, pid).get("cloud", True)):
             s.error("Облачные запросы доступны только владельцу", 403)
+        if d.provider == "ollama" and not s.permissions(c, pid, user).get("ollama", True):
+            s.error("Нет доступа к профилю", 403)
         providers, _ = assist.providers(c, user)
         if d.provider not in (*assist.CLOUD, "ollama") or d.provider not in providers:
             s.error("Провайдер не настроен", 503)
@@ -517,77 +663,145 @@ def ask_preview(req: Request, pid: str, d: Task):
         return preview
 
 
+def prepare(c,p,user,d,preview=False):
+    pid=p["id"]
+    providers, online = assist.providers(c, user)
+    rights=s.permissions(c,pid,user)
+    config=s.policy(c,pid)
+    if any(not n.strip() or len(n)>100 for n in d.names):
+        s.error("Проверьте имена для замены")
+    if d.visibility=="once" and d.provider!="ollama" or d.provider=="shell" and d.visibility!="team":
+        s.error("Режим истории недоступен")
+    if d.provider in assist.CLOUD and (p["role"] != "owner" or not config.get("cloud",True)):
+        s.error("Облачные запросы отключены",403)
+    if d.provider in ("shell","ollama") and not rights.get(d.provider,True):
+        s.error("Нет доступа к профилю",403)
+    if d.provider == "shell":
+        if not online:
+            s.error("Исполнитель отключён",503)
+        if not d.confirm:
+            s.error("Подтвердите запуск команды",403)
+        scripts=config.get("scripts",{})
+        if scripts and d.question not in scripts:
+            s.error("Разрешены только утверждённые проверки",403)
+        runtime=config.get("runtime")
+        if runtime:
+            worker=c.execute("SELECT providers FROM worker WHERE id=1").fetchone()
+            if not worker or json.loads(worker[0]).get("runtime")!=runtime:
+                s.error("Требуемая среда выполнения недоступна",503)
+        model="sandbox"
+    else:
+        if d.provider not in providers:
+            s.error("Провайдер не настроен",503)
+        model=providers[d.provider]
+        if d.provider!="local":
+            if not d.confirm and not preview:
+                s.error("Подтвердите передачу вложений",403)
+            if assist.restricted(d.path, config):
+                s.error("Для этого файла доступен только локальный анализ",403)
+            if d.model != model or not d.recipient or d.recipient != assist.recipient(d.provider):
+                s.error("Проверьте получателя и модель. Подтвердите передачу заново.",409)
+    data=s.read(c,pid,d.rev)
+    if d.path not in data:
+        s.error("Файл отсутствует",404)
+    files.check_secrets(d.path)
+    files.check_secrets(d.question)
+    files.check_secrets(d.stdin)
+    result={"question":d.question,"payload":None}
+    if d.provider=="shell":
+        if d.paths is not None and any(k not in data for k in d.paths):
+            s.error("Файл отсутствует",404)
+        result["payload"]={"paths":d.paths,"stdin":d.stdin}
+    elif d.provider!="local":
+        advanced = (preview or d.previewHash is not None or d.paths is not None or
+                    d.start or d.end or d.base or d.signatures or d.alias or d.names or
+                    d.mask or d.hints or d.language != "ru")
+        if advanced:
+            if d.mask_contacts is not None or d.preview_digest is not None:
+                s.error("Обновите состав запроса и подтвердите передачу заново.",409)
+            previous=s.read(c,pid,d.base) if d.base else None
+            result=assist.compose(d,data,previous,config)
+            selected = [d.path] if d.paths is None else d.paths
+            binding = d.model_dump(exclude={"confirm","requestId","previewHash"})
+            sources = [[s.digest(data[path]), s.digest(previous.get(path, "")) if previous else None]
+                       for path in selected]
+            result["hash"]=s.digest(json.dumps([user, pid, binding, sources, result["payload"]], sort_keys=True))
+            if not preview and result["hash"] != d.previewHash:
+                s.error("Изменился запрос. Откройте просмотр заново",409)
+        elif len(data[d.path]) > 30000:
+            s.error("Выберите файл до 30 000 символов")
+        else:
+            files.check_secrets(data[d.path])
+    return model,data[d.path],result
+
+
+@app.post(P+"/preview")
+def preview(req:Request,pid:str,d:Task):
+    with s.db() as c:
+        user=s.user(c,req)
+        p=s.role(c,user,pid,"edit",d.rev)
+        return prepare(c,p,user,d,True)[2]
+
+
 @app.post(P + "/ask")
 def ask(req: Request, pid: str, d: Task):
     with s.db(True) as c:
         user = s.user(c, req)
         p = s.role(c, user, pid, "edit", d.rev)
-        providers, online = assist.providers(c, user)
-        if d.provider in assist.CLOUD and p["role"] != "owner":
-            s.error("Облачные запросы доступны только владельцу", 403)
-        if d.provider == "shell":
-            if not online:
-                s.error("Исполнитель отключён", 503)
-            if not d.confirm:
-                s.error("Подтвердите запуск команды", 403)
-            model = "sandbox"
-        else:
-            if d.provider not in providers:
-                s.error("Провайдер не настроен", 503)
-            model = providers[d.provider]
-            if d.provider != "local" and not d.confirm:
-                s.error("Подтвердите передачу выбранного файла", 403)
-        question = d.question
-        if d.provider in ("shell", "local"):
-            body = s.read(c, pid, d.rev).get(d.path)
-            if body is None:
-                s.error("Файл отсутствует", 404)
-            files.check_secrets(d.path)
-            files.check_secrets(question)
-        else:
-            body, preview = network_request(c, user, p, d, model)
-            # Old clients can still send files without recognised contacts.
-            if d.mask_contacts is None:
-                if preview["changed"] or d.preview_digest is not None:
-                    s.error("Обновите страницу и проверьте контактные данные.", 409)
-            elif d.preview_digest != preview["masked_digest" if d.mask_contacts else "original_digest"]:
-                s.error("Предпросмотр устарел. Проверьте запрос заново.", 409)
-            outbound = privacy.transmitted(d.path, body, question, d.mask_contacts)
-            question = outbound[2]
-        job = assist.enqueue(
-            c,
-            p,
-            user,
-            "shell" if d.provider == "shell" else "chat",
-            d.provider,
-            d.path,
-            question,
-            model,
-        )
+        if d.requestId:
+            old=c.execute("""SELECT j.id,j.status FROM requests r LEFT JOIN jobs j ON j.id=r.job
+                          WHERE r.project=? AND r.author=? AND r.token=?""",(pid,user,d.requestId)).fetchone()
+            if old:
+                if old["id"] is None:
+                    s.error("Повторный запрос. Задание уже удалено",409)
+                return dict(old)
+        model,body,prepared=prepare(c,p,user,d)
+        outbound = None
+        packet = None
+        if d.provider not in ("local", "shell"):
+            if prepared["payload"] is not None:
+                packet = dict(paths=d.paths if d.paths is not None else [d.path],
+                              payload=prepared["payload"], mask=d.mask)
+                outbound = (d.path, body, prepared["question"])
+            else:
+                preview = assist.transfer_preview(user, pid, d, body)
+                if d.mask_contacts is None:
+                    if preview["changed"] or d.preview_digest is not None:
+                        s.error("Обновите страницу и проверьте контактные данные.", 409)
+                elif d.preview_digest != preview["masked_digest" if d.mask_contacts else "original_digest"]:
+                    s.error("Предпросмотр устарел. Проверьте запрос заново.", 409)
+                outbound = privacy.transmitted(d.path, body, d.question, d.mask_contacts)
+                prepared["question"] = outbound[2]
+        job = assist.enqueue(c,p,user,"shell" if d.provider=="shell" else "chat",d.provider,d.path,
+                             "" if d.visibility=="once" else prepared["question"],model)
         if d.provider in assist.CLOUD:
-            c.execute(
-                "INSERT INTO job_approvals(id,digest) VALUES(?,?)",
-                (job["id"], assist.approval(job, body, d.mask_contacts)),
-            )
+            digest = (assist.bundle_approval(job, packet, s.read(c, pid, d.rev))
+                      if packet else assist.approval(job, body, d.mask_contacts))
+            c.execute("INSERT INTO job_approvals(id,digest) VALUES(?,?)", (job["id"], digest))
+        pending = prepared["payload"] if d.provider == "shell" else packet
+        c.execute("INSERT INTO extras(job,visibility,pending) VALUES(?,?,?)",(
+            job["id"],d.visibility,json.dumps(pending) if job["status"]=="queued" and pending else None))
+        if d.requestId:
+            c.execute("INSERT INTO requests VALUES(?,?,?,?)",(pid,user,d.requestId,job["id"]))
     if job["status"] == "queued":
         return {"id": job["id"], "status": "queued"}
     try:
         result = (
             (assist.local(d.path, body, d.question), None, None, 0)
             if d.provider == "local"
-            else assist.ollama(model, *outbound, d.recipient)
+            else assist.ollama(model, *outbound, d.recipient, d.output, prepared["payload"])
         )
         with s.db(True) as c:
             s.role(c, s.user(c, req), pid, "edit", d.rev)
             assist.expire(c)
-            assist.record(c, job, result)
+            direct=assist.record(c, job, result)
             r = c.execute(
                 "SELECT id,status,answer FROM jobs WHERE id=? AND project=? AND author=? AND rev=?",
                 (job["id"], pid, user, d.rev),
             ).fetchone()
             if not r:
                 s.error("Задача закрыта", 409)
-            return dict(r)
+            return dict(r,answer=direct) if direct and d.visibility=="once" else dict(r)
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         with s.db(True) as c:
             c.execute(
@@ -598,6 +812,7 @@ def ask(req: Request, pid: str, d: Task):
 
 
 class Compare(Edit):
+    base:int|None=Field(default=None,gt=0,lt=2**31)
     path: str | None = None
     text: str | None = None
     target: int | None = Field(default=None, gt=0, lt=2**31)
@@ -609,7 +824,7 @@ def compare(req: Request, pid: str, d: Compare):
 
     with s.db() as c:
         s.role(c, s.user(c, req), pid, "read", d.rev)
-        before = s.read(c, pid, d.rev)
+        before = s.read(c, pid, d.base or d.rev)
         if d.target is not None:
             after = s.read(c, pid, d.target)
         else:
@@ -652,3 +867,181 @@ def compare(req: Request, pid: str, d: Compare):
         or sum(map(len, lines)) > 79000
         or any("полный файл доступен" in line for line in lines),
     }
+
+
+class Checks(Edit):
+    target: int | None = Field(default=None, gt=0, lt=2**31)
+
+
+@app.post(P + "/checks")
+def checks(req: Request, pid: str, d: Checks):
+    with s.db() as c:
+        p = s.role(c, s.user(c, req), pid, "read", d.rev)
+        if "review" not in json.loads(p["tools"]):
+            s.error("Включите проверку кода", 403)
+        data = s.read(c,pid,d.rev)
+        previous = s.read(c,pid,d.target) if d.target else None
+    return dict(issues=assist.analyze("check",data,previous))
+
+
+def proposal_source(c,pid,user,jid,rev):
+    job=c.execute("""SELECT j.*,e.visibility,e.details FROM jobs j LEFT JOIN extras e ON j.id=e.job
+        WHERE j.project=? AND j.rev=? AND j.id=? AND j.rowid>? AND j.status='done' AND kind='chat'""",
+        (pid,rev,jid,s.permissions(c,pid,user).get("since",0))).fetchone()
+    if not job or job["visibility"]=="once" or job["visibility"]=="private" and job["author"]!=user:
+        s.error("Нет доступа к предложению",403)
+    if json.loads(job["details"] or "{}").get("truncated"):
+        s.error("Ответ прерван по лимиту",409)
+    return " · "+job["model"]+(" · "+jid if job["visibility"] in (None,"team") else "")
+
+
+class Inspect(Change):
+    single:bool=False
+
+
+@app.post(P+"/inspect")
+def inspect_proposal(req:Request,pid:str,d:Inspect):
+    with s.db() as c:
+        s.role(c,s.user(c,req),pid,"edit",d.rev)
+        data=s.read(c,pid,d.rev)
+    return assist.analyze("inspect",data.get(d.path,""),d.text or "",d.single,list(data))
+
+
+class Batch(Edit):
+    edits:dict[str,str]=Field(min_length=1,max_length=300)
+    createOnly:bool=False
+    job:str|None=None
+
+
+@app.post(P+"/batch")
+def batch(req:Request,pid:str,d:Batch):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        s.role(c,user,pid,"edit",d.rev)
+        data=s.read(c,pid,d.rev)
+        s.editable(c,pid,user,d.edits)
+        if d.createOnly and data.keys() & d.edits.keys():
+            s.error("Файл уже существует",409)
+        source=proposal_source(c,pid,user,d.job,d.rev) if d.job else ""
+        return dict(rev=s.save(c,pid,user,d.rev,data|d.edits,f"Изменено файлов · {len(d.edits)}"+source))
+
+
+class Move(Edit):
+    path:str
+    dest:str
+
+
+@app.post(P+"/move")
+def move(req:Request,pid:str,d:Move):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        s.role(c,user,pid,"edit",d.rev)
+        s.editable(c,pid,user,[d.path,d.dest])
+        data=s.read(c,pid,d.rev)
+        if d.path not in data or d.dest in data:
+            s.error("Исходный файл отсутствует или новый путь уже занят",409)
+        data[d.dest]=data.pop(d.path)
+        config=s.policy(c,pid)
+        if config.get("start")==d.path:
+            config["start"]=d.dest
+            c.execute("INSERT OR REPLACE INTO policies VALUES(?,?)",(pid,json.dumps(config)))
+        return dict(rev=s.save(c,pid,user,d.rev,data,d.path+" → "+d.dest))
+
+
+class Settings(Input):
+    title:str|None=Field(default=None,max_length=64)
+    start:str|None=None
+    archived:bool|None=None
+
+
+@app.post(P+"/settings")
+def settings(req:Request,pid:str,d:Settings):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        p=s.role(c,user,pid,"owner")
+        config=s.policy(c,pid)
+        if d.title is not None:
+            if not d.title.strip():
+                s.error("Нужно название")
+            files.check_secrets(d.title)
+            c.execute("UPDATE projects SET title=? WHERE id=?",(d.title.strip(),pid))
+        if d.start is not None:
+            if d.start not in s.read(c,pid,p["rev"]):
+                s.error("Нет стартового файла",404)
+            config["start"]=d.start
+        if d.archived is not None:
+            config["archived"]=d.archived
+            if d.archived:
+                c.execute("UPDATE jobs SET status='cancelled',lease=NULL,answer='Проект в архиве' WHERE project=? AND status IN ('running','queued')",(pid,))
+        c.execute("INSERT OR REPLACE INTO policies VALUES(?,?)",(pid,json.dumps(config)))
+        s.audit(c,pid,user,"Обновлены настройки проекта")
+    return dict(ok=True)
+
+
+class Personal(Input):
+    pin:bool
+    note:str=Field(max_length=500)
+
+
+@app.post(P+"/personal")
+def personal(req:Request,pid:str,d:Personal):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        s.role(c,user,pid)
+        files.check_secrets(d.note)
+        c.execute("INSERT OR REPLACE INTO personal VALUES(?,?,?,?)",(pid,user,d.note,d.pin))
+    return dict(ok=True)
+
+
+class Target(Input):
+    target:int=Field(gt=0,lt=2**31)
+
+
+class Fork(Target):
+    title:str=Field(min_length=1,max_length=64)
+
+
+@app.post(P+"/fork")
+def fork(req:Request,pid:str,d:Fork):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        s.role(c,user,pid,"owner")
+        return s.create(c,user,d.title,s.read(c,pid,d.target),"fork:v"+str(d.target))
+
+
+class Mark(Target):
+    label:str=Field(max_length=64)
+
+
+@app.post(P+"/mark")
+def mark(req:Request,pid:str,d:Mark):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        s.role(c,user,pid,"owner")
+        s.read(c,pid,d.target)
+        files.check_secrets(d.label)
+        c.execute("DELETE FROM marks WHERE project=? AND rev=?",(pid,d.target))
+        if d.label.strip():
+            if c.execute("SELECT count(*) FROM marks WHERE project=?",(pid,)).fetchone()[0]>=5:
+                s.error("Уже закреплены пять версий")
+            c.execute("INSERT INTO marks VALUES(?,?,?)",(pid,d.target,d.label))
+        s.audit(c,pid,user,f"Обновлена метка версии {d.target}")
+    return dict(ok=True)
+
+
+@app.get(P+"/history")
+def history(req:Request,pid:str,path:str):
+    with s.db() as c:
+        s.role(c,s.user(c,req),pid)
+        changed=[]
+        last=None
+        gaps=[]
+        for row in c.execute("SELECT rev FROM versions WHERE project=? ORDER BY rev",(pid,)):
+            rev=row[0]
+            text=s.read(c,pid,rev).get(path)
+            if rev>1 and prev!=rev-1:
+                gaps.append(rev)
+            elif text!=last:
+                changed.append(rev)
+            last,prev=text,rev
+    return dict(revs=changed[::-1],gaps=gaps)

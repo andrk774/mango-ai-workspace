@@ -2,6 +2,9 @@
 
 from pathlib import Path
 import argparse
+import hashlib
+import json
+import difflib
 import os
 import sys
 import subprocess
@@ -28,7 +31,7 @@ SKIP = {
 }
 
 
-def snapshot(folder):
+def snapshot(folder, skipped=None):
     folder = Path(folder)
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError("Укажите папку без символических ссылок")
@@ -43,6 +46,9 @@ def snapshot(folder):
             if item.name.lower() in SKIP or (
                 item.name.lower().startswith(".env") and item.name != ".env.example"
             ):
+                if skipped is not None:
+                    reason="служебные" if item.name.lower() in SKIP else "настройки"
+                    skipped[reason]=skipped.get(reason,0)+1
                 continue
             name = files.path(item.relative_to(folder).as_posix())
             if item.is_dir():
@@ -91,13 +97,47 @@ def compare(before, after):
             yield "~ " + name
 
 
+def report(folder):
+    skipped={}
+    data=snapshot(folder,skipped)
+    return dict(files=len(data),bytes=sum(len(text.encode()) for text in data.values()),
+                skipped=skipped,pointers=[name for name,text in data.items()
+                if text.startswith("version https://git-lfs.github.com/spec/v1")])
+
+
+def lines(before,after,name):
+    files.path(name)
+    if name not in before and name not in after:
+        raise ValueError("Файл отсутствует")
+    return "\n".join(difflib.unified_diff(before.get(name,"").splitlines(),
+                       after.get(name,"").splitlines(),"a/"+name,"b/"+name,lineterm=""))
+
+
+def verify(before,after):
+    def manifest(data):
+        return {k:(len(v.encode()),hashlib.sha256(v.encode()).hexdigest()) for k,v in data.items()}
+    a,b=manifest(before),manifest(after)
+    return sorted(k for k in a.keys()|b.keys() if a.get(k)!=b.get(k))
+
+
+def long_paths(data,dest,limit):
+    return [str(Path(dest).absolute()/name) for name in sorted(data)
+            if len(str(Path(dest).absolute()/name))>limit]
+
+
 def main():
     parser = argparse.ArgumentParser()
     choices = parser.add_subparsers(dest="mode", required=True)
-    for name in ["pack", "diff"]:
+    check=choices.add_parser("check")
+    check.add_argument("folder",type=Path)
+    for name in ["pack", "diff", "verify", "paths"]:
         task = choices.add_parser(name)
         task.add_argument("folder", type=Path)
         task.add_argument("zip", type=Path)
+        if name=="diff":
+            task.add_argument("--file")
+        if name=="paths":
+            task.add_argument("--limit",type=int,default=260)
     edit = choices.add_parser("open")
     edit.add_argument("zip", type=Path)
     edit.add_argument("folder", type=Path)
@@ -105,13 +145,24 @@ def main():
         "--ide", type=Path, help="Абсолютный путь к доверенной программе Mango IDE"
     )
     args = parser.parse_args()
-    if args.mode == "pack":
+    if args.mode=="check":
+        print(json.dumps(report(args.folder),ensure_ascii=False,indent=2))
+    elif args.mode=="paths":
+        print("\n".join(long_paths(archive(args.zip),args.folder,args.limit)) or "Длины путей допустимы")
+    elif args.mode=="verify":
+        mismatches=verify(snapshot(args.folder),archive(args.zip))
+        print("\n".join(mismatches) or "Размеры и SHA-256 совпадают")
+        if mismatches:
+            sys.exit(1)
+    elif args.mode == "pack":
         src = snapshot(args.folder)
         if args.zip.resolve().is_relative_to(args.folder.resolve()):
             raise ValueError("Сохраните архив вне исходной папки")
         with open(args.zip, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
             f.write(files.pack(src))
         print(len(src), "файлов. Проверьте содержимое архива перед отправкой.")
+    elif args.mode=="diff" and args.file:
+        print(lines(snapshot(args.folder),archive(args.zip),args.file) or "Файлы совпадают")
     elif args.mode == "diff":
         print(
             "\n".join(compare(snapshot(args.folder), archive(args.zip)))
