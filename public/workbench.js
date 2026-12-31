@@ -55,7 +55,8 @@ const pathsList = (all = false) =>
   "</div>";
 const chosen = () => new FormData($("#dialogForm")).getAll("paths");
 const allowSave = () =>
-  !active() || confirm("Сохранение отменит активное задание. Продолжить?");
+  (!owner() || !nextExpiry() || confirm("После записи исчезнет "+nextExpiry()+". Продолжить?")) &&
+  (!active() || confirm("Сохранение отменит активное задание. Продолжить?"));
 const parseLines = (s) =>
   s
     .split("\n")
@@ -100,6 +101,7 @@ function providerSite() {
       : (provider === "ollama" ? me.site + " · " : "") + me.retention[provider];
 }
 function initEditor() {
+  editorAid();
   if ($("#ask")) {
     const q = $("#ask textarea");
     q.value = drafts.get(draftKey()) || "";
@@ -306,6 +308,17 @@ function navigation() {
       tree() +
       "</details>" +
       '<div class="row wrap">' +
+      (!project.rights.snapshot ? btn("reviewRoom", "Рецензии и показ") : "") +
+      (!project.rights.snapshot?btn("guardPanel","Защита данных")+btn("skillQueue","Очередь проверок")+(writable()?btn("handoffPanel","Согласование запросов"):""):"")+
+      btn("studioPanel", "Лаборатория Studio") +
+      btn("tutorPanel", "Учебная мастерская") +
+      btn("copyRange","Выделение для VS Code")+
+      btn("lineTools","Строки и клавиатура")+
+      btn("readPanel", "Строка и лупа") +
+      btn("enclose", "Расширить выделение") +
+      btn("junit", "Сравнить JUnit") +
+      btn("inspectData", "Проверить API и переводы") +
+      btn("climateSample", "Данные для Mango Studio") +
       btn("back", "Назад") +
       btn("forward", "Вперёд") +
       (paired ? btn("jump", paired, "", JSON.stringify([paired])) : "") +
@@ -548,7 +561,7 @@ function contextDialog(shell = false) {
   const modes =
     '<label>Фрагмент<select name="mode"><option value="whole">Файлы целиком</option><option value="range">Строки текущего файла</option><option value="signatures">Сигнатуры Python</option><option value="diff">Изменения от версии</option></select></label>';
   const fields = shell
-    ? '<label>Стандартный ввод<textarea name="stdin" maxlength="8192"></textarea></label>'
+    ? '<label>Часовой пояс<select name="tz"><option>UTC0</option><option>MSK-3</option><option>EST5</option></select></label><label>Стандартный ввод<textarea name="stdin" maxlength="8192"></textarea></label>'
     : local
       ? ""
       : modes +
@@ -568,6 +581,8 @@ function contextDialog(shell = false) {
           "Скрыть пути вложений. Упоминания в тексте сохранятся",
         ) +
         checked("mask", "Заменить телефоны и почту", true) +
+        '<label>Исключить строки после извлечения. На строку три числа через пробел — номер вложения, от и до<textarea name="omit"></textarea></label>'+
+        '<label>Открыть отдельные даты в формате ГГГГ/ММ/ДД. На строку номер вложения и номер даты из просмотра<textarea name="reveal"></textarea></label>'+
         field("names", "Заменить имена через запятую") +
         checked("hints", "Только подсказка без решения") +
         checked("english", "Пояснения по-английски") +
@@ -596,13 +611,15 @@ function contextDialog(shell = false) {
     shell ? "К подтверждению" : local ? "Запустить проверку" : "Предпросмотр",
     async (d) => {
       const extra = shell
-        ? { paths: chosen(), stdin: d.stdin }
+        ? { paths: chosen(), stdin: d.stdin,tz:d.tz }
         : { visibility: d.visibility };
       if (!shell && !local) {
         Object.assign(extra, {
           paths: chosen(),
           alias: !!d.alias,
           mask: !!d.mask,
+          omit:parseLines(d.omit).map(l=>l.split(/\s+/).map(Number)),
+          reveal:parseLines(d.reveal).map(l=>l.split(/\s+/).map(Number)),
           hints: !!d.hints,
           names: d.names
             .split(",")
@@ -634,7 +651,7 @@ function contextDialog(shell = false) {
             "Запуск без сети. Вывод видят все участники.\n" +
               d.question +
               "\n" +
-              extra.paths.join("\n"),
+              extra.paths.join("\n")+shellSnapshot(extra.paths)+" · "+d.tz,
           )
         )
           return send();
@@ -669,6 +686,7 @@ function contextDialog(shell = false) {
             }[extra.visibility],
           ) +
           "</p>" +
+          compareBundle(preview,recipient+" · "+model)+
           "<small>Примерно " +
           preview.tokens +
           " токенов. Резерв ответа " +
@@ -958,6 +976,27 @@ async function workbench(action, id) {
     rev = project.rev;
   const selectedVersion = () => +$("#dialogForm [name=target]").value;
   switch (action) {
+    case "reviewRoom": return reviewRoom();
+    case "skillQueue": return skillQueue();
+    case "guardPanel": return guardPanel();
+    case "handoffPanel": return handoffPanel();
+    case "studioPanel": return studioPanel();
+    case "tutorPanel": return tutorPanel();
+    case "copyRange": return copyRange();
+    case "lineTools":return lineTools();
+    case "advice":return advice(id);
+    case "readPanel": return readerPanel();
+    case "enclose": {
+      const range=findEnclosing(code.value,code.selectionStart,code.selectionEnd);
+      modal.close();code.focus();
+      if(range)code.setSelectionRange(...range);
+      else notice("Границы не найдены");
+      return;
+    }
+    case "climateSample": return sampleDialog();
+    case "inspectData": return Inspector.open();
+    case "junit":
+      return reportsDialog();
     case "navigate":
       return navigation();
     case "jump":
@@ -1128,13 +1167,15 @@ async function workbench(action, id) {
           " процессов · " +
           data.cpus +
           ' CPU</small><select id="stream"><option>stdout</option><option>stderr</option></select><pre id="streamText"></pre>' +
-          btn("quoteError", "Добавить выделение в вопрос", "", id),
+          '<p>'+esc(exitHelp(data.exit))+'</p><label>Строки<select id="severity"><option value="all">Все</option><option value="errors">Ошибки</option><option value="warnings">Предупреждения</option></select></label>'+
+          telemetry(data)+btn("quoteError", "Добавить выделение в вопрос", "", id),
         "",
         null,
         true,
       );
       const show = () =>
-        ($("#streamText").textContent = data[$("#stream").value]);
+        ($("#streamText").innerHTML = colored(data[$("#stream").value], $("#severity").value));
+      $("#severity").onchange=show;
       $("#stream").onchange = show;
       show();
       return;
@@ -1221,6 +1262,7 @@ async function workbench(action, id) {
         (d) =>
           updateProject("/policy", {
             cloud: !!d.cloud,
+            previous_blocked: project.policy.blocked || [],
             blocked: parseLines(d.blocked),
             days: +d.days,
             reserve: +d.reserve,
@@ -1232,6 +1274,8 @@ async function workbench(action, id) {
       if (lose())
         return dialog(
           "Переместить файл",
+          (project.local_only?.includes(path)
+            ? '<p class="warn">Передача моделям останется запрещённой. Владелец сможет пересмотреть новый путь в настройках приватности.</p>' : "") +
           field("dest", "Новый путь", path, "required maxlength=240"),
           "Переместить",
           (d) =>
@@ -1331,10 +1375,18 @@ async function workbench(action, id) {
         },
       );
     }
+    case "schemas":return schemaDialog();
+    case "dependencies":{
+      const id=project.id;
+      const result=await api(url("/validate-data"),{rev,mode:"deps"});
+      if(project?.id===id&&project.rev===rev)dialog("Зависимости снимка",'<p>Локальная проверка package-lock v2/v3, манифестов Python и прямых импортов. Имена пакетов и модулей могут отличаться.</p><pre>'+esc(result.lines.join("\n"))+'</pre>',"",null,true);
+      return;
+    }
+    case "explainPy":
     case "checks": {
       if (dirty()) throw Error("Сначала сохраните файл");
       const target = id ? +id : null;
-      const data = await api(url("/checks"), { rev, target });
+      const data = await api(url("/checks"), { rev, target, hints: action === "explainPy" });
       dialog(
         "Замечания проекта",
         '<div class="stack">' +
@@ -1345,6 +1397,10 @@ async function workbench(action, id) {
           ) +
           btn("newIssues", "Только новые") +
           btn("checks", "Все замечания") +
+          btn("schemas","Проверить данные и индексы") +
+          btn("dependencies","Зависимости снимка") +
+          btn("explainPy", "Разобрать Python по строкам") +
+          (action === "explainPy" ? "<p>Эвристические подсказки для ручной проверки. Код не выполнялся. Имена с подчёркиванием в начале исключены из поиска пропущенных аргументов.</p>" : "") +
           (data.issues
             .map((i) =>
               btn(

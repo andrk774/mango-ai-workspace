@@ -1146,3 +1146,14 @@ summary {
 .zoom23 .nums {
   font-size: 23px;
 }
+#inspectorRows pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:45vh; overflow:auto }
+#inspectorRows select {max-width:100%}
+#dialogForm label[hidden] {display:none}
+#cursorView {display:block; font:600 1.2rem/1.25 monospace; white-space:pre; overflow:hidden; height:2.3em; padding:5px; overflow-wrap:anywhere}
+.visuallyHidden {position:absolute; width:1px; height:1px; clip-path:inset(50%); overflow:hidden}
+.foot.leftKeys {flex-direction:row-reverse}
+.code{position:relative}
+.codeHint{position:absolute;bottom:2px;left:2px;pointer-events:none;font:600 17px monospace;background:#182238;color:#efffff;padding:5px;max-width:97%;white-space:pre-wrap;overflow-wrap:anywhere}
+.codeHint.drag{z-index:2;bottom:auto;width:max-content;max-width:100%;font-size:20px;line-height:1.2;white-space:pre;overflow:hidden;box-shadow:0 3px 10px #1115;border-radius:6px}
+.srOnly{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+.ansi30{color:#8692a0}.ansi31{color:#ed6372}.ansi32{color:#2cb277}.ansi33{color:#c49335}.ansi34{color:#4c8fea}.ansi35{color:#d173ce}.ansi36{color:#18a4a7}.ansi37{color:#a5afc9}

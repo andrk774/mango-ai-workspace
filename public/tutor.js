@@ -1,0 +1,679 @@
+"use strict";
+// Pure functions for the local classroom. All learner input stays inert.
+const TutorKit = (() => {
+  const ok = (value, message) => {
+    if (!value) throw Error(message);
+  };
+  const text = (value, cap = 2048) => {
+    ok(
+      typeof value === "string" &&
+        value.trim() &&
+        value.length <= cap &&
+        !/[\x00-\x08\x0b-\x1f\x7f]/.test(value),
+      "Заполните поля и проверьте длину текста",
+    );
+    return value;
+  };
+  const lines = (code) => text(code, 12000).split("\n");
+  const source = [
+    "def positives(values):",
+    "    result = []",
+    "    for n in values:",
+    "        if n >= 0:",
+    "            result.append(n)",
+    "    return result",
+  ].join("\n");
+  const sample = {
+    title:
+      "Оставьте только положительные числа. Для [0, 1, -2] должен получиться [1].",
+    source,
+    allowed: "4",
+    answers: [
+      source.replace(">= 0", "> 0"),
+      source.replace("n >= 0", "0 < n"),
+    ].join("\n---\n"),
+    hints:
+      "Проверьте, должен ли ноль попадать в ответ.\nИщите нестрогое сравнение в условии.",
+    steps: [
+      "2 | Создать пустой список | Вызов функции каждый раз создаёт новый список.",
+      "3 | Взять очередное число | Цикл завершается после последнего элемента.",
+      "4 | Отобрать подходящее число | Именно здесь решается судьба нуля.",
+      "5 | Сохранить прошедшее проверку число | append добавляет элемент в конец.",
+      "6 | Передать результат | Выход расположен после цикла.",
+    ].join("\n"),
+  };
+  function lesson(raw = sample) {
+    const source = lines(raw.source);
+    ok(
+      source.length >= 2 &&
+        source.length <= 30 &&
+        source.every((s) => s.trim() && s.length <= 400),
+      "Укажите от 2 до 30 непустых строк длиной до 400 символов",
+    );
+    const allowed = new Set();
+    for (const part of text(raw.allowed, 160).split(",")) {
+      const m = /^(\d+)(?:-(\d+))?$/.exec(part.trim());
+      ok(
+        m &&
+          +m[1] > 0 &&
+          +(m[2] ?? m[1]) <= source.length &&
+          +m[1] <= +(m[2] ?? m[1]),
+        "Укажите существующие строки, например 2, 4-5",
+      );
+      for (let n = +m[1]; n <= +(m[2] ?? m[1]); n++) allowed.add(n);
+    }
+    const answers = text(raw.answers, 48000).split("\n---\n");
+    ok(
+      answers.length <= 8 && new Set(answers).size === answers.length,
+      "До восьми разных эталонов",
+    );
+    let count = null;
+    for (const answer of answers) {
+      const a = lines(answer);
+      const changes = a
+        .map((s, i) => (s !== source[i] ? i + 1 : 0))
+        .filter(Boolean);
+      ok(
+        a.length === source.length &&
+          changes.length &&
+          changes.every((n) => allowed.has(n)) &&
+          (count === null || count === changes.length),
+        "У эталонов должно быть одинаковое число исправленных строк в разрешённых зонах",
+      );
+      count = changes.length;
+    }
+    const steps = text(raw.steps, 6000)
+      .split("\n")
+      .map((row) => {
+        const fields = row.split("|").map((x) => x.trim());
+        const [n, name, note] = fields;
+        ok(
+          fields.length === 3 &&
+            /^\d+$/.test(n) &&
+            source[+n - 1] &&
+            name &&
+            note,
+          "Для каждого шага введите номер строки | описание | комментарий",
+        );
+        return { line: +n, name, note };
+      });
+    ok(
+      steps.length >= 2 &&
+        steps.length <= source.length &&
+        new Set(steps.map((x) => x.line)).size === steps.length,
+      "Нужны разные номера строк и хотя бы два шага",
+    );
+    const hints = text(raw.hints)
+      .split("\n")
+      .map((s) => text(s, 300));
+    ok(hints.length <= 10, "Не более десяти подсказок");
+    return {
+      title: text(raw.title, 400),
+      source,
+      answers,
+      allowed,
+      count,
+      hints,
+      steps,
+    };
+  }
+  function check(task, draft) {
+    const rows = draft.split("\n");
+    const changed = [],
+      outside = [];
+    for (let i = 0; i < Math.max(rows.length, task.source.length); i++) {
+      if (rows[i] === task.source[i]) continue;
+      changed.push(i + 1);
+      if (!task.allowed.has(i + 1)) outside.push(i + 1);
+    }
+    const format = rows.length === task.source.length;
+    const variant = task.answers.indexOf(draft);
+    return {
+      pass: format && !outside.length && variant >= 0,
+      variant,
+      changed,
+      outside,
+      format,
+    };
+  }
+  function feedback(task, draft, failed = 0) {
+    const r = check(task, draft);
+    const attempts = failed + (r.pass ? 0 : 1);
+    return { ...r, attempts, hints: task.hints.slice(0, attempts) };
+  }
+  function submit(task, code, stop, edge, share = false) {
+    const result = check(task, code);
+    ok(result.pass, "Сначала исправьте пример по эталону");
+    ok(
+      stop.trim() && edge.trim(),
+      "Поясните завершение алгоритма и приведите краевой случай",
+    );
+    const entry = {
+      title: task.title,
+      code,
+      stop: text(stop),
+      edge: text(edge),
+    };
+    // Group results only reference mentor-provided strings, never free-form answers.
+    return {
+      entry,
+      group:
+        share === true
+          ? { variant: result.variant, lines: result.changed }
+          : null,
+    };
+  }
+  function card(task, wrong, day) {
+    ok(
+      !check(task, wrong).pass && wrong.trim(),
+      "Нужен пример с подтверждённым расхождением",
+    );
+    const date = new Date(day + "T00:00:00Z");
+    ok(
+      /^\d{4}-\d\d-\d\d$/.test(day) &&
+        Number.isFinite(+date) &&
+        date.toISOString().slice(0, 10) === day,
+      "Укажите дату повторения",
+    );
+    return {
+      question: task.title,
+      example: wrong,
+      solution: task.answers[0],
+      review: day,
+    };
+  }
+  function shuffled(a, random = Math.random) {
+    const values = a.slice();
+    for (let i = values.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [values[i], values[j]] = [values[j], values[i]];
+    }
+    if (values.length > 1 && values.every((v, i) => v === a[i]))
+      values.push(values.shift());
+    return values;
+  }
+  function grade(task, match) {
+    return task.steps.map(({ line, note }, i) => ({
+      correct: line === match[i],
+      note,
+    }));
+  }
+  function shareCopy(task, group) {
+    ok(
+      group && Number.isInteger(group.variant) && task.answers[group.variant],
+      "Сначала сдайте решение с согласием на сравнение",
+    );
+    return {
+      format: "mango-example-v1",
+      title: task.title,
+      source: task.source.join("\n"),
+      answer: task.answers[group.variant],
+      share: true,
+    };
+  }
+  function readCopy(task, copy) {
+    ok(
+      copy?.format === "mango-example-v1" &&
+        copy.share === true &&
+        copy.title === task.title &&
+        copy.source === task.source.join("\n") &&
+        typeof copy.answer === "string" &&
+        Object.keys(copy).length === 5,
+      "Проверьте согласие и исходное упражнение",
+    );
+    const r = check(task, copy.answer);
+    ok(r.pass, "Решение не совпадает с вариантом наставника");
+    return { variant: r.variant, lines: r.changed };
+  }
+  function ordered(task, indices) {
+    const correct = task.answers[0].split("\n");
+    return (
+      indices.length === task.source.length &&
+      new Set(indices).size === indices.length &&
+      indices.every(
+        (n, i) => Number.isInteger(n) && correct[n - 1] === correct[i],
+      )
+    );
+  }
+  function trace(kind, input) {
+    const tokens = text(input, 400)
+      .split(",")
+      .map((x) => x.trim());
+    ok(
+      tokens.length <= 40 && tokens.every((s) => /^-?\d{1,6}$/.test(s)),
+      "Введите до 40 целых чисел из 1–6 цифр через запятую",
+    );
+    ok(["positive", "sum", "unique"].includes(kind), "Нет такого примера");
+    const rows = [{ n: null, values: [] }],
+      out = [];
+    for (const n of tokens.map(Number)) {
+      if (kind === "sum") out.push((out.at(-1) || 0) + n);
+      if (kind === "unique" && !out.includes(n)) out.push(n);
+      if (kind === "positive" && n > 0) out.push(n);
+      rows.push({ n, values: out.slice() });
+    }
+    return rows;
+  }
+  return {
+    sample,
+    lesson,
+    check,
+    feedback,
+    submit,
+    card,
+    shuffled,
+    grade,
+    ordered,
+    shareCopy,
+    readCopy,
+    trace,
+  };
+})();
+
+function tutorPanel() {
+  const K = TutorKit,
+    q = (id) => document.getElementById("t" + id);
+  const b = (id, name) =>
+    '<button type="button" id="t' + id + '">' + name + "</button>";
+  const area = (id, name, rows = 2, max = 2048) =>
+    "<label>" +
+    name +
+    '<textarea id="t' +
+    id +
+    '" rows="' +
+    rows +
+    '" maxlength="' +
+    max +
+    '" spellcheck="false"></textarea></label>';
+  const p = (id) => '<pre role="status" id="t' + id + '"></pre>';
+  const open = (title) =>
+    "<details><summary>" + title + '</summary><div class="stack">';
+  const end = "</div></details>";
+  const fields = [
+    ["title", "Задача", 2, 400],
+    ["source", "Исходник с ошибкой", 6, 12000],
+    ["allowed", "Строки для правки, например 2, 4-5", 1, 160],
+    [
+      "answers",
+      "Правильные варианты целиком. Разделяйте строкой из трёх дефисов",
+      9,
+      48000,
+    ],
+    ["hints", "Подсказки по порядку, каждая на своей строке", 3, 2048],
+    ["steps", "Чтение кода · номер строки | шаг | комментарий", 5, 6000],
+  ];
+  dialog(
+    "Учебная мастерская",
+    `
+   <p>Текстовая проверка по образцам наставника, включая пробелы. Код не запускается. Все работы останутся здесь до закрытия окна. Скачайте нужное перед выходом.</p>
+   ${open("Наставнику · подготовить упражнение")}
+   ${area("Bundle", "Обмен заданием JSON · содержит эталоны и подсказки", 3, 154000)}
+   ${b("BundleGet", "Сформировать текст задания")}${b("BundleSet", "Заполнить поля из текста задания")}
+   <p>Подготовьте от 2 до 30 непустых строк. Варианты должны менять одинаковое число строк. Для нового задания начнётся отдельное сравнение группы.</p>
+   ${fields.map(([id, label, rows, max]) => area(id, label, rows, max)).join("")}
+   ${b("Create", "Открыть копию для ученика")}${p("Created")}${end}
+   <h3 id="tTitle"></h3><pre id="tView"></pre>
+   ${area("Draft", "Исправьте учебную копию", 7, 12000)}
+   ${p("Diff")}<div class="row">${b("Check", "Проверить правку")}${b("Reset", "Сбросить правку")}</div>
+   ${p("Hint")}
+   ${area("Stop", "Когда алгоритм завершится?")}${area("Edge", "Какой краевой случай стоит проверить?")}
+   <div><input type="checkbox" id="tShare"> <label for="tShare">Разрешаю показать группе совпавший образец и результат проверки без моих пояснений</label></div>
+   ${b("Send", "Сдать в портфолио")}${p("Status")}
+   ${open("Чтение кода · найдите строку для каждого шага")}
+     <div id="tRead" class="stack"></div>${b("ReadCheck", "Показать комментарии наставника")}${p("Notes")}
+   ${end}
+   ${open("Восстановите порядок строк готового решения")}
+     <p>Расставьте строки первого исправленного варианта наставника.</p>
+     <div id="tArrange" class="stack"></div>${b("Order", "Сверить порядок")}${p("OrderResult")}
+   ${end}
+   ${open("Алгоритмы · пройдите встроенный пример по шагам")}
+    <label>Пример<select id="tAlgorithm">
+    <option value="positive">Только положительные числа</option>
+    <option value="sum">Нарастающая сумма</option>
+    <option value="unique">Удаление повторов</option></select></label>
+    <label>Список<input id="tNumbers" maxlength="400" value="3, 0, -1, 3, 8"></label>
+    ${b("Begin", "Начать заново")}${p("Frame")}
+    <div class="row">${b("Back", "Назад")}${b("Next", "Следующий шаг")}</div>
+   ${end}
+   ${open("Карточки · разберите последнюю неудачную проверку")}
+     <label>Дата повторения<input type="date" id="tDate"></label>
+     ${b("Card", "Создать из ошибки")}${p("Cards")}
+     ${b("SaveCards", "Скачать карточки JSON")}
+   ${end}
+   ${open("Портфолио · принятые решения")}
+     ${p("Collection")}${b("Save", "Скачать работы JSON")}
+   ${end}
+   ${open("Группа · добровольное сравнение одной задачи")}
+    <p>Показывайте только этот раздел. В группе видны совпавшие образцы без личных пояснений. Каждая загрузка считается отдельно. Для раздельной работы передайте наставнику только текст из поля «Копия для группы».</p>
+    ${area("Copy", "Копия для группы · после сдачи с согласием", 3, 60000)}
+    ${area("Import", "Вставьте одну добровольно переданную копию JSON", 3, 60000)}
+    ${b("Compare", "Проверить и добавить к сравнению")}
+    ${b("Another", "Ещё одна попытка")}${p("Summary")}
+    <div class="choices" id="tGroup"></div>
+   ${end}`,
+    "",
+    null,
+    true,
+  );
+  let task = K.lesson(),
+    attempts = 0,
+    wrong = "",
+    frames = [],
+    step = 0,
+    group = [],
+    submitted = false;
+  const portfolio = [],
+    cards = [];
+  const say = (id, value) => {
+    q(id).textContent = value;
+  };
+  function on(id, fn) {
+    q(id).onclick = () => {
+      const err = $("#modal [role=alert]");
+      err.textContent = "";
+      try {
+        fn();
+      } catch (error) {
+        err.textContent = error.message;
+        err.scrollIntoView({ block: "nearest" });
+      }
+    };
+  }
+  function download(name, data) {
+    if (!data.length) throw Error("Нет записей для выгрузки");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(
+      new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+    );
+    a.download = "Mango-" + name + ".json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+  for (const [id] of fields) q(id).value = K.sample[id];
+  function diff() {
+    const r = K.check(task, q("Draft").value);
+    say(
+      "Diff",
+      (r.format ? "" : "Сохраните число строк. ") +
+        (r.outside.length
+          ? "Правка за пределами зоны · " + r.outside.join(", ")
+          : "Изменено строк · " + r.changed.length + " из " + task.count),
+    );
+    say("Status", "");
+  }
+  function compare() {
+    const dest = q("Group");
+    dest.replaceChildren();
+    say("Summary", "Добровольных решений · " + group.length);
+    const table = document.createElement("table"),
+      row = table.insertRow();
+    for (const variant of new Set(group.map((g) => g.variant))) {
+      const work = group.filter((g) => g.variant === variant);
+      const cell = row.insertCell(),
+        pre = document.createElement("pre");
+      pre.textContent =
+        "Вариант " +
+        (variant + 1) +
+        " · работ " +
+        work.length +
+        "\n✓ Эталон совпал\n✓ Зона соблюдена · строки " +
+        work[0].lines.join(", ") +
+        "\n" +
+        task.answers[variant];
+      cell.append(pre);
+    }
+    if (group.length) dest.append(table);
+  }
+  function restart() {
+    attempts = 0;
+    wrong = "";
+    submitted = false;
+    q("Send").disabled = false;
+    q("Draft").value = task.source.join("\n");
+    q("Edge").value = q("Stop").value = "";
+    q("Share").checked = false;
+    q("Copy").readOnly = true;
+    q("Copy").value = q("Import").value = "";
+    for (const id of ["Draft", "Share", "Edge", "Stop", "Reset", "Check"])
+      q(id).disabled = false;
+    for (const id of ["Hint", "Notes", "OrderResult"]) say(id, "");
+    say("Title", task.title);
+    say(
+      "View",
+      task.source
+        .map(
+          (line, i) =>
+            (task.allowed.has(i + 1) ? "✎ " : "  ") + (i + 1) + "  " + line,
+        )
+        .join("\n"),
+    );
+    diff();
+    const ids = task.source.map((_, i) => i + 1);
+    q("Read").replaceChildren();
+    for (const item of K.shuffled(task.steps)) {
+      const label = document.createElement("label"),
+        select = document.createElement("select");
+      label.textContent = item.name;
+      select.id = "tLine" + task.steps.indexOf(item);
+      select.onchange = () => say("Notes", "");
+      select.add(new Option("Строка…", ""));
+      ids.forEach((n) => select.add(new Option(String(n), String(n))));
+      label.append(select);
+      q("Read").append(label);
+    }
+    const order = K.shuffled(ids);
+    function arrange() {
+      q("Arrange").replaceChildren();
+      order.forEach((n, i) => {
+        const row = document.createElement("div"),
+          code = document.createElement("pre");
+        code.textContent = task.answers[0].split("\n")[n - 1];
+        row.append(code);
+        for (const dir of [-1, 1]) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = dir === 1 ? "↓ Вниз" : "↑ Вверх";
+          btn.disabled = !order[i + dir];
+          btn.onclick = () => {
+            [order[i + dir], order[i]] = [order[i], order[i + dir]];
+            say("OrderResult", "");
+            arrange();
+          };
+          row.append(btn);
+        }
+        q("Arrange").append(row);
+      });
+    }
+    arrange();
+    on("Order", () =>
+      say(
+        "OrderResult",
+        K.ordered(task, order)
+          ? "Порядок восстановлен"
+          : "Пока не совпадает. Проверьте вложенность блоков.",
+      ),
+    );
+    compare();
+  }
+  function check() {
+    const draft = q("Draft").value;
+    const r = K.feedback(task, draft, attempts);
+    attempts = r.attempts;
+    if (!r.pass && draft.trim()) wrong = draft;
+    say("Hint", r.hints.map((v, i) => i + 1 + ". " + v).join("\n"));
+    say(
+      "Status",
+      r.pass
+        ? "Правка совпала с эталоном"
+        : "Нет совпадения. Неудачных попыток · " + attempts,
+    );
+    return r.pass;
+  }
+  on("BundleGet", () => {
+    const raw = Object.fromEntries(fields.map(([id]) => [id, q(id).value]));
+    K.lesson(raw);
+    q("Bundle").value = JSON.stringify(raw);
+  });
+  on("BundleSet", () => {
+    let raw;
+    try {
+      raw = JSON.parse(q("Bundle").value);
+    } catch {
+      throw Error("Ожидается учебное задание JSON");
+    }
+    if (!raw || typeof raw !== "object")
+      throw Error("Ожидается учебное задание JSON");
+    K.lesson(raw);
+    for (const [id] of fields) q(id).value = raw[id];
+    say("Created", "Проверьте образцы и откройте копию для ученика");
+  });
+  on("Create", () => {
+    task = K.lesson(
+      Object.fromEntries(fields.map(([id]) => [id, q(id).value])),
+    );
+    group = [];
+    restart();
+    say("Created", "Новая копия готова");
+  });
+  q("Draft").oninput = diff;
+  on("Check", check);
+  on("Reset", () => {
+    q("Draft").value = task.source.join("\n");
+    diff();
+  });
+  on("ReadCheck", () => {
+    const match = task.steps.map((s, i) => +q("Line" + i).value);
+    if (match.some((n) => !n)) throw Error("Выберите строку для каждого шага");
+    say(
+      "Notes",
+      K.grade(task, match)
+        .map(
+          ({ correct, note }, i) =>
+            (correct ? "✓ Верно" : "× Попробуйте ещё") +
+            " · " +
+            task.steps[i].name +
+            "\n" +
+            note,
+        )
+        .join("\n\n"),
+    );
+  });
+  on("Send", () => {
+    if (submitted || !check()) return;
+    if (portfolio.length >= 100)
+      throw Error("Скачайте 100 работ и откройте тренажёр заново");
+    const r = K.submit(
+      task,
+      q("Draft").value,
+      q("Stop").value,
+      q("Edge").value,
+      q("Share").checked,
+    );
+    portfolio.push(r.entry);
+    if (r.group) {
+      group.push(r.group);
+      q("Copy").value = JSON.stringify(K.shareCopy(task, r.group));
+    }
+    for (const id of ["Draft", "Share", "Edge", "Stop", "Reset", "Check"])
+      q(id).disabled = true;
+    say(
+      "Collection",
+      portfolio
+        .map((x) => [x.title, x.code, x.stop, x.edge].join("\n"))
+        .join("\n\n"),
+    );
+    compare();
+    submitted = true;
+    q("Send").disabled = true;
+    say(
+      "Status",
+      "Принято · работ в портфолио " +
+        portfolio.length +
+        ". Для новой попытки откройте раздел «Группа» ниже.",
+    );
+  });
+  on("Another", restart);
+  on("Compare", () => {
+    let copy;
+    try {
+      copy = JSON.parse(q("Import").value);
+    } catch {
+      throw Error("Ожидается копия для группы в формате JSON");
+    }
+    group.push(K.readCopy(task, copy));
+    q("Import").value = "";
+    compare();
+  });
+  on("Save", () => download("portfolio", portfolio));
+  on("SaveCards", () => download("cards", cards));
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  q("Date").value = [
+    tomorrow.getFullYear(),
+    tomorrow.getMonth() + 1,
+    tomorrow.getDate(),
+  ]
+    .map((n) => String(n).padStart(2, "0"))
+    .join("-");
+  on("Card", () => {
+    if (cards.length >= 100)
+      throw Error("Скачайте 100 карточек и откройте тренажёр заново");
+    const card = K.card(task, wrong, q("Date").value);
+    cards.push(card);
+    wrong = "";
+    say(
+      "Cards",
+      cards
+        .map((x) =>
+          [x.review, x.question, x.example, "Эталон", x.solution].join("\n"),
+        )
+        .join("\n\n"),
+    );
+  });
+  function frame() {
+    const row = frames[step];
+    q("Back").disabled = step === 0;
+    q("Next").disabled = step === frames.length - 1;
+    say(
+      "Frame",
+      "Шаг " +
+        step +
+        " из " +
+        (frames.length - 1) +
+        (step ? " · взяли " + row.n : "") +
+        "\n[" +
+        row.values.join(", ") +
+        "]",
+    );
+  }
+  function begin() {
+    frames = K.trace(q("Algorithm").value, q("Numbers").value);
+    step = 0;
+    frame();
+  }
+  on("Begin", begin);
+  for (const id of ["Algorithm", "Numbers"])
+    q(id).oninput = () => {
+      q("Back").disabled = q("Next").disabled = true;
+      say("Frame", "Для нового списка нажмите «Начать заново»");
+    };
+  on("Back", () => {
+    step--;
+    frame();
+  });
+  on("Next", () => {
+    step++;
+    frame();
+  });
+  // Purge hidden form values on close. A replacement dialog must be left alone.
+  const current = q("Draft");
+  modal.addEventListener(
+    "close",
+    () => {
+      if (current.isConnected && !modal.open) modal.replaceChildren();
+    },
+    { once: true },
+  );
+  restart();
+  begin();
+}

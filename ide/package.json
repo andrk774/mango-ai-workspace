@@ -1,0 +1,10 @@
+{
+ "name": "mango-location",
+ "displayName": "Mango Workspace · выделение",
+ "description": "Открывает выделение только при совпадении локального текста.",
+ "main": "./extension.js",
+ "version": "0.1.0",
+ "publisher": "local",
+ "engines": {"vscode": "^1.85.0"},
+ "contributes": {"commands": [{"command": "mango.select", "title":"Mango · Принять выделение из буфера"}]}
+}

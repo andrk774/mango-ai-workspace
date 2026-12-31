@@ -8,6 +8,7 @@ import urllib.request
 from urllib.parse import urlsplit
 import files
 import privacy
+import guard
 import store as s
 
 PLUGINS = {
@@ -68,7 +69,8 @@ def providers(c, name):
     row = c.execute("SELECT * FROM worker WHERE seen>=?", (s.now() - 45,)).fetchone()
     if row and cloud_allowed(name):
         models = json.loads(row["providers"])
-        result.update({key: models[key] for key in CLOUD if models.get(key)})
+        if models.get("privacy_policy") == privacy.policy_id():
+            result.update({key: models[key] for key in CLOUD if models.get(key)})
     return result, bool(row)
 
 
@@ -138,6 +140,11 @@ def compose(d,data,previous,policy):
             text=matcher.sub(lambda m:labels[m[0]],text)
         return text
 
+    omissions=getattr(d,"omit",[])
+    reveals=getattr(d,"reveal",[])
+    if any(not 1<=r[0]<=len(paths) for r in omissions+reveals) or (reveals and not d.mask):
+        s.error("Проверьте номера вложений и режим замены")
+    stats=[]
     question=clean(d.question)
     parts=[]
     size=0
@@ -162,7 +169,15 @@ def compose(d,data,previous,policy):
                 s.error("Слишком большой объём сравнения")
             body="\n".join(difflib.unified_diff(before.splitlines(),body.splitlines(),n=d.context,lineterm=""))
         name=("sample"+("" if index==1 else str(index))+PurePosixPath(path).suffix) if d.alias else path
-        body=clean(body)
+        body=guard.conceal(body,index,omissions)
+        shown,counts,dates=guard.report(body,[n for k,n in reveals if k==index],matcher)
+        if d.mask:
+            body=shown
+        else:
+            counts={k:v if k=="имя" else 0 for k,v in counts.items()}
+        if matcher:
+            body=matcher.sub(lambda m:labels[m[0]],body)
+        stats.append(dict(counts=counts, dates=dates if d.mask else []))
         size+=len(body)
         if size>30000:
             s.error("Для вложений доступно 30 000 символов в сумме")
@@ -172,7 +187,7 @@ def compose(d,data,previous,policy):
     instructions+=("Дай одну подсказку без решения и кода. " if d.hints else "Исправленный файл верни полностью в одном блоке Markdown. ")
     payload=instructions+"\n"+json.dumps(dict(question=question,attachments=parts),ensure_ascii=False)
     files.check_secrets(payload)
-    return dict(payload=payload,question=question,parts=[dict(path=part["path"],tokens=(len(part["source"].encode())+2)//3) for part in parts],
+    return dict(stats=stats,window=guard.limit(d.provider,payload,d.output),payload=payload,question=question,parts=[dict(path=part["path"],tokens=(len(part["source"].encode())+2)//3) for part in parts],
                 tokens=(len(payload.encode())+2)//3, reserve=d.output)
 
 
@@ -262,7 +277,9 @@ def ollama(model, path, body, question, approved_origin, output=768, payload=Non
         data.get("prompt_eval_count"),
         data.get("eval_count"),
         None, dict(truncated=data.get("done_reason") in ("length","max_tokens") or data.get("done") is False),
-    ), ollama_metrics(data, (time.monotonic()-started)*1000))
+    ), dict(ollama_metrics(data, (time.monotonic()-started)*1000),
+            estimate=(len((system+"\n"+content).encode())+2)//3,
+            actual=data.get("prompt_eval_count") if type(data.get("prompt_eval_count")) is int else None))
 
 
 def record(c, j, result):
@@ -302,6 +319,7 @@ def record(c, j, result):
 
 
 def expire(c):
+    c.execute("DELETE FROM proposals WHERE ts<=? OR rev<>(SELECT rev FROM projects WHERE projects.id=proposals.project)",(s.now()-86400,))
     c.execute(
         """UPDATE jobs SET status='expired',lease=NULL WHERE status IN ('queued','running') AND updated<=?""",
         (s.now() - 240,),
@@ -312,6 +330,8 @@ def expire(c):
 
 
 def enqueue(c, p, name, kind, provider, path, question, model):
+    if c.execute("SELECT 1 FROM drain").fetchone():
+        s.error("Исполнитель на обслуживании", 503)
     t = s.now()
     start = t - t % 86400
     pid = p["id"]
@@ -355,3 +375,13 @@ def enqueue(c, p, name, kind, provider, path, question, model):
         c, pid, name, "Терминал" if kind == "shell" else "Помощник · " + NAMES[provider]
     )
     return c.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+
+
+def question_overlap(question, data, policy):
+    """Catch long verbatim excerpts, without retaining text or naming the match."""
+    if len(question) < 128:
+        return False
+    chunks = [question[i:i+96] for i in range(0, len(question)-95, 32)
+              if len(question[i:i+96].strip()) >= 64]
+    return any(fragment in body for path, body in data.items()
+               if restricted(path, policy) for fragment in chunks)

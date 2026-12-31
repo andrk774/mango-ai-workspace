@@ -126,7 +126,7 @@ class Features(unittest.TestCase):
     def test_context_preview_dispatch(self):
         import manage
         cfg={"claude": "model"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         task=dict(rev=1, provider="claude", recipient="Anthropic", model="model", path="main.py", question="Mango email@sample.com",
                   confirm=True, paths=["main.py", "settings.json"], start=1, end=2, alias=True, mask=True,
                   names=["Mango"], language="en", hints=True)
@@ -138,7 +138,7 @@ class Features(unittest.TestCase):
                 self.assertEqual(self.a.post(self.u + "/ask", json=req).status_code, 409)
                 req["previewHash"]=preview["hash"]
                 self.a.post(self.u + "/ask", json=req).raise_for_status()
-                job=manage.take(cfg)
+                job=manage.take(worker.privacy.announce(cfg))
                 import privacy
                 privacy.check_dispatch(job)
                 self.assertEqual(preview["payload"],job["payload"])
@@ -160,7 +160,7 @@ class Features(unittest.TestCase):
         import manage
         import privacy
         cfg = {"claude": "demo"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         task = dict(rev=1, provider="claude", model="demo", recipient="Anthropic",
                     path="main.py", question="Проверить @example", confirm=True,
                     paths=["main.py", "settings.json"], alias=True, mask=True)
@@ -174,10 +174,11 @@ class Features(unittest.TestCase):
             self.assertEqual(self.a.get(self.u).json()["today"], 0)
             self.a.post(self.u + "/ask", json=task).raise_for_status()
             with patch.dict(os.environ, WORKSPACE_LOCAL_ONLY_PATHS="settings.json"):
-                self.assertIsNone(manage.take(cfg))
+                self.assertIsNone(manage.take(worker.privacy.announce(cfg)))
                 self.assertEqual(self.a.post(self.u + "/preview", json=task).status_code, 403)
+            manage.take(worker.privacy.announce(cfg))
             self.a.post(self.u + "/ask", json=task).raise_for_status()
-            job = manage.take(cfg)
+            job = manage.take(worker.privacy.announce(cfg))
             privacy.check_dispatch(job)
             self.assertNotIn("settings.json", job["payload"])
             with patch.dict(os.environ, WORKSPACE_LOCAL_ONLY_PATHS="settings.json"):
@@ -234,7 +235,7 @@ class Features(unittest.TestCase):
 
     def test_permissions(self):
         import manage
-        manage.take({"claude":"small"})
+        manage.take(worker.privacy.announce({"claude":"small"}))
         self.a.post(self.u+"/members",json=dict(name="boris",role="edit",shell=False,ollama=False,
              folder="docs",archive=False,tools=True,future=True)).raise_for_status()
         self.assertEqual(self.ask("shell",self.b).status_code,403)
@@ -355,10 +356,10 @@ class Features(unittest.TestCase):
 
     def test_syntax_and_proposal(self):
         import manage
-        manage.take({"claude":"test"})
+        manage.take(worker.privacy.announce({"claude":"test"}))
         with patch.dict(os.environ,CLOUD_USERS="anna"):
             self.ask("claude").raise_for_status()
-            job=manage.take({"claude":"test"})
+            job=manage.take(worker.privacy.announce({"claude":"test"}))
             manage.finish(dict(job,result=["answer",1,1,0,{"truncated":True}]))
         req=dict(rev=1,path="main.py",text="x=0",job=job["id"])
         self.assertEqual(self.a.put(self.u+"/files",json=req).status_code,409)
@@ -472,10 +473,10 @@ class Features(unittest.TestCase):
 
     def test_proposal_attribution(self):
         import manage
-        manage.take({"claude":"test-profile"})
+        manage.take(worker.privacy.announce({"claude":"test-profile"}))
         with patch.dict(os.environ,CLOUD_USERS="anna"):
             self.ask("claude").raise_for_status()
-            job=manage.take({"claude":"test-profile"})
+            job=manage.take(worker.privacy.announce({"claude":"test-profile"}))
             manage.finish(dict(job,result=["answer",1,1,0]))
         self.a.put(self.u+"/files",json=dict(rev=1,path="main.py",text="x=0",job=job["id"])).raise_for_status()
         self.a.post(self.u+"/jobs/"+job["id"]+"/erase").raise_for_status()

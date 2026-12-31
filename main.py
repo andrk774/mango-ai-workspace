@@ -4,6 +4,7 @@ import json
 import asyncio
 import logging
 import manage
+import operations
 import os
 from urllib.parse import urlsplit
 from typing import Literal
@@ -17,7 +18,9 @@ import store as s
 import files
 import assist
 import privacy
+import guard as transfer_guard
 import identity
+import review_room
 
 BASE = Path(__file__).parent
 
@@ -27,6 +30,8 @@ async def snapshots():
         await asyncio.sleep(600)
         try:
             await run_in_threadpool(manage.maintenance)
+            if (await run_in_threadpool(operations.report))["wal_warning"]:
+                logging.warning("Журнал SQLite велик. Проверьте свободное место и длительные чтения.")
         except Exception:
             logging.error(
                 "Ошибка резервного копирования. Проверьте свободное место и каталог backups."
@@ -35,13 +40,14 @@ async def snapshots():
 
 @asynccontextmanager
 async def lifespan(app):
-    s.setup()
-    task = asyncio.create_task(snapshots())
-    try:
-        yield
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    with operations.lease():
+        s.setup()
+        task = asyncio.create_task(snapshots())
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -160,6 +166,7 @@ def me(req: Request):
         projects.sort(key=lambda item:(item["archived"],not item["pin"]))
         providers, online = assist.providers(c, name)
         return dict(
+            runtimeTools=json.loads(c.execute("SELECT providers FROM worker WHERE id=1").fetchone()[0]).get("tools",{}) if online else {},
             cloudLimit=int(os.getenv("DAILY_CLOUD_TASKS", "10")),
             user=name,
             site=os.getenv("OLLAMA_LOCATION","Расположение не указано"),
@@ -221,6 +228,7 @@ def github(req: Request, d: Github):
 
 
 P = "/api/projects/{pid}"
+review_room.register(app, P)
 
 
 @app.get(P)
@@ -401,6 +409,10 @@ class Member(Input):
 
 
 def revoke(c,pid,name):
+    c.execute("DELETE FROM proposals WHERE project=? AND author=?",(pid,name))
+    c.execute("DELETE FROM delegates WHERE project=? AND replacement=?",(pid,name))
+    c.execute("DELETE FROM reviews WHERE project=? AND reviewer=?",(pid,name))
+    c.execute("DELETE FROM presentations WHERE project=? AND speaker=?",(pid,name))
     c.execute("DELETE FROM members WHERE project=? AND name=?", (pid,name))
     c.execute(
         "UPDATE jobs SET status='cancelled',answer='',lease=NULL WHERE project=? AND author=? AND status IN ('running','queued')",
@@ -445,6 +457,7 @@ def leave(req: Request,pid:str):
 
 
 class Policy(Input):
+    previous_blocked: list[str] | None = Field(default=None, max_length=100)
     days:int = Field(default=0, ge=0, le=3650)
     blocked:list[str] = Field(default_factory=list,max_length=100)
     cloud:bool=True
@@ -467,10 +480,14 @@ def policy(req:Request,pid:str,d:Policy):
             files.check_secrets(key)
             files.check_secrets(cmd)
         config=s.policy(c,pid)
+        if ("blocked" in d.model_fields_set and config.get("blocked")
+                and not set(config["blocked"]).issubset(d.blocked)
+                and d.previous_blocked != config["blocked"]):
+            s.error("Список закрытых путей изменился. Откройте настройки заново.",409)
         if {"scripts","runtime"} & d.model_fields_set:
             c.execute("""UPDATE jobs SET status='cancelled',answer='Изменены настройки терминала',lease=NULL
                 WHERE project=? AND provider='shell' AND status IN ('queued','running')""",(pid,))
-        config.update(d.model_dump(exclude_unset=True))
+        config.update(d.model_dump(exclude_unset=True,exclude={"previous_blocked"}))
         c.execute("INSERT OR REPLACE INTO policies VALUES(?,?)",(pid,json.dumps(config)))
         c.execute("""UPDATE jobs SET status='cancelled',answer='Изменены правила обработки',lease=NULL
             WHERE project=? AND provider NOT IN ('local','shell') AND status IN ('queued','running')""",(pid,))
@@ -627,7 +644,10 @@ class Task(Edit):
     hints:bool=False
     language:Literal["ru","en"]="ru"
     output:int=Field(default=768,ge=1,le=4096)
+    tz:Literal["UTC0","MSK-3","EST5"]="UTC0"
     stdin:str=Field(default="",max_length=8192)
+    omit:list[list[int]]=Field(default_factory=list,max_length=80)
+    reveal:list[list[int]]=Field(default_factory=list,max_length=80)
     previewHash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
@@ -636,7 +656,10 @@ def network_request(c, user, p, d, model):
         s.error("Конфиденциальный файл. Выберите локальный анализ.", 403)
     if not d.recipient or d.model != model or d.recipient != assist.recipient(d.provider):
         s.error("Проверьте получателя и модель. Подтвердите передачу заново.", 409)
-    body = s.read(c, p["id"], d.rev).get(d.path)
+    data = s.read(c, p["id"], d.rev)
+    if assist.question_overlap(d.question, data, s.policy(c, p["id"])):
+        s.error("Вопрос содержит фрагмент закрытого файла. Удалите его или выберите локальный анализ.", 403)
+    body = data.get(d.path)
     if body is None:
         s.error("Файл отсутствует", 404)
     if len(body) > 30000:
@@ -668,6 +691,8 @@ def prepare(c,p,user,d,preview=False):
     providers, online = assist.providers(c, user)
     rights=s.permissions(c,pid,user)
     config=s.policy(c,pid)
+    if any(len(r)!=3 for r in d.omit) or any(len(r)!=2 for r in d.reveal):
+        s.error("Ожидаются номер вложения и диапазон либо номер даты")
     if any(not n.strip() or len(n)>100 for n in d.names):
         s.error("Проверьте имена для замены")
     if d.visibility=="once" and d.provider!="ollama" or d.provider=="shell" and d.visibility!="team":
@@ -711,9 +736,11 @@ def prepare(c,p,user,d,preview=False):
     if d.provider=="shell":
         if d.paths is not None and any(k not in data for k in d.paths):
             s.error("Файл отсутствует",404)
-        result["payload"]={"paths":d.paths,"stdin":d.stdin}
+        result["payload"]={"paths":d.paths,"stdin":d.stdin,"tz":d.tz}
     elif d.provider!="local":
-        advanced = (preview or d.previewHash is not None or d.paths is not None or
+        if assist.question_overlap(d.question, data, config):
+            s.error("Вопрос содержит фрагмент закрытого файла. Удалите его или выберите локальный анализ.", 403)
+        advanced = (preview or d.omit or d.reveal or d.previewHash is not None or d.paths is not None or
                     d.start or d.end or d.base or d.signatures or d.alias or d.names or
                     d.mask or d.hints or d.language != "ru")
         if advanced:
@@ -755,6 +782,15 @@ def ask(req: Request, pid: str, d: Task):
                 if old["id"] is None:
                     s.error("Повторный запрос. Задание уже удалено",409)
                 return dict(old)
+        if d.requestId and d.requestId.startswith("handoff_"):
+            s.role(c,user,pid,"owner",d.rev)
+            entries=pending_handoffs(c,pid,d.rev)
+            row=next((x for x in entries if "handoff_"+x["proof"]==d.requestId),None)
+            if not row or Task.model_validate_json(row["task"]).model_copy(update={
+                "previewHash":d.previewHash,"confirm":True,"requestId":d.requestId}) != d:
+                s.error("Заявка отозвана, истекла или заменена",409)
+            s.role(c,row["author"],pid,"edit",d.rev)
+            c.execute("DELETE FROM proposals WHERE project=? AND author=?",(pid,row["author"]))
         model,body,prepared=prepare(c,p,user,d)
         outbound = None
         packet = None
@@ -772,6 +808,7 @@ def ask(req: Request, pid: str, d: Task):
                     s.error("Предпросмотр устарел. Проверьте запрос заново.", 409)
                 outbound = privacy.transmitted(d.path, body, d.question, d.mask_contacts)
                 prepared["question"] = outbound[2]
+                transfer_guard.limit(d.provider,assist.prompt(*outbound),d.output)
         job = assist.enqueue(c,p,user,"shell" if d.provider=="shell" else "chat",d.provider,d.path,
                              "" if d.visibility=="once" else prepared["question"],model)
         if d.provider in assist.CLOUD:
@@ -862,6 +899,9 @@ def compare(req: Request, pid: str, d: Compare):
     with s.db() as c:
         s.role(c, s.user(c, req), pid, "read", d.rev)
     return {
+        "added": len(after.keys()-before.keys()),
+        "removed": len(before.keys()-after.keys()),
+        "changed": sum(before[key]!=after[key] for key in before.keys() & after.keys()),
         "diff": "\n".join(lines[:800])[:80000],
         "partial": len(lines) > 800
         or sum(map(len, lines)) > 79000
@@ -869,7 +909,23 @@ def compare(req: Request, pid: str, d: Compare):
     }
 
 
+class InspectionData(Edit):
+    mode: Literal["data","deps"]
+    example: str = Field(default="",max_length=64000)
+
+
+@app.post(P+"/validate-data")
+def validate_data(req:Request,pid:str,d:InspectionData):
+    with s.db() as c:
+        p=s.role(c,s.user(c,req),pid,"read",d.rev)
+        if "review" not in json.loads(p["tools"]):
+            s.error("Включите проверку кода",403)
+        payload=s.read(c,pid,d.rev) if d.mode=="deps" else d.example
+    return dict(lines=assist.analyze(d.mode,payload))
+
+
 class Checks(Edit):
+    hints: bool = False
     target: int | None = Field(default=None, gt=0, lt=2**31)
 
 
@@ -881,7 +937,7 @@ def checks(req: Request, pid: str, d: Checks):
             s.error("Включите проверку кода", 403)
         data = s.read(c,pid,d.rev)
         previous = s.read(c,pid,d.target) if d.target else None
-    return dict(issues=assist.analyze("check",data,previous))
+    return dict(issues=assist.analyze("check",data,previous,d.hints))
 
 
 def proposal_source(c,pid,user,jid,rev):
@@ -923,6 +979,8 @@ def batch(req:Request,pid:str,d:Batch):
         if d.createOnly and data.keys() & d.edits.keys():
             s.error("Файл уже существует",409)
         source=proposal_source(c,pid,user,d.job,d.rev) if d.job else ""
+        if data | d.edits == data:
+            return dict(rev=d.rev)
         return dict(rev=s.save(c,pid,user,d.rev,data|d.edits,f"Изменено файлов · {len(d.edits)}"+source))
 
 
@@ -942,9 +1000,14 @@ def move(req:Request,pid:str,d:Move):
             s.error("Исходный файл отсутствует или новый путь уже занят",409)
         data[d.dest]=data.pop(d.path)
         config=s.policy(c,pid)
+        if assist.restricted(d.path, config) and not assist.restricted(d.dest, config):
+            blocked = config.setdefault("blocked", [])
+            if len(blocked) >= 100:
+                s.error("Нет места для нового запрета. Объедините закрытые пути в папку.",409)
+            blocked.append(d.dest)
         if config.get("start")==d.path:
             config["start"]=d.dest
-            c.execute("INSERT OR REPLACE INTO policies VALUES(?,?)",(pid,json.dumps(config)))
+        c.execute("INSERT OR REPLACE INTO policies VALUES(?,?)",(pid,json.dumps(config)))
         return dict(rev=s.save(c,pid,user,d.rev,data,d.path+" → "+d.dest))
 
 
@@ -1045,3 +1108,76 @@ def history(req:Request,pid:str,path:str):
                 changed.append(rev)
             last,prev=text,rev
     return dict(revs=changed[::-1],gaps=gaps)
+
+class Sample(Edit):
+    text:str=Field(default="",max_length=65536)
+    expected:list[str]=Field(default_factory=list,max_length=40)
+    paths:list[str]=Field(default_factory=list,max_length=60)
+    blocked:list[str]=Field(default_factory=list,max_length=100)
+
+@app.post(P+"/filter-sample")
+def filter_sample(req:Request,pid:str,d:Sample):
+    with s.db() as c:
+        user=s.user(c,req)
+        s.role(c,user,pid,"read",d.rev)
+        cfg=s.policy(c,pid)
+        old=privacy._PHONE.sub("[телефон]",privacy._MAIL.sub("[email]",d.text))
+        new=privacy.masked(d.text)
+        decisions=[]
+        for prefix in d.blocked:
+            files.path(prefix)
+        for path in d.paths:
+            files.path(path)
+            prefix=next((x for x in d.blocked if path==x or path.startswith(x+"/")),None)
+            decisions.append(dict(path=path,current=assist.restricted(path,cfg),
+                reason="Общее правило сервера" if privacy.local_only(path) else
+                       "Правило проекта · "+prefix if prefix else "Путь разрешён"))
+        return dict(baseline=old,current=new,paths=decisions,
+            missed=[x for x in d.expected if x and x in new],
+            previousMissed=[x for x in d.expected if x and x in old])
+
+def pending_handoffs(c,pid,rev):
+    items=rows(c,"""SELECT h.author,h.task,h.ts FROM proposals h JOIN members m
+        ON h.project=m.project AND m.name=h.author AND m.role='edit'
+        WHERE h.project=? AND h.rev=? AND h.ts>?""",pid,rev,s.now()-86400)
+    return [dict(x,proof=s.digest(json.dumps([pid,x],sort_keys=True))) for x in items
+            if not s.permissions(c,pid,x["author"]).get("snapshot")]
+
+
+@app.get(P+"/handoffs")
+def handoffs(req:Request,pid:str):
+    with s.db() as c:
+        user=s.user(c,req)
+        p=s.role(c,user,pid,"edit")
+        available,_=assist.providers(c,p["owner"])
+        items=[]
+        if p["role"]=="owner":
+            items=pending_handoffs(c,pid,p["rev"])
+        return dict(models={k:available[k] for k in assist.CLOUD if k in available and s.policy(c,pid).get("cloud",True)},items=items)
+
+@app.post(P+"/handoffs")
+def propose(req:Request,pid:str,d:Task):
+    """No job and no delegation of cloud credentials. Owner must rebuild the preview."""
+    with s.db(True) as c:
+        user=s.user(c,req)
+        p=s.role(c,user,pid,"edit",d.rev)
+        if p["role"]=="owner" or d.provider not in assist.CLOUD:
+            s.error("Нужны права редактора и облачная модель",403)
+        if d.paths is None or d.visibility!="team" or d.stdin or d.confirm:
+            s.error("Укажите вложения и общий режим")
+        prepare(c,s.role(c,p["owner"],pid,"edit",d.rev),p["owner"],d,True)
+        c.execute("INSERT OR REPLACE INTO proposals VALUES (?,?,?,?,?)",(pid,d.rev,user,d.model_dump_json(),s.now()))
+        return {"ok":True}
+
+class ClearProposal(Edit):
+    proof:str=Field(pattern=r"^[a-f0-9]{64}$")
+
+@app.post(P+"/resolve")
+def resolve(req:Request,pid:str,d:ClearProposal):
+    with s.db(True) as c:
+        s.role(c,s.user(c,req),pid,"owner",d.rev)
+        match=next((x for x in pending_handoffs(c,pid,d.rev) if x["proof"]==d.proof),None)
+        if not match:s.error("Заявка уже изменилась",409)
+        c.execute("DELETE FROM proposals WHERE project=? AND author=?",(pid,match["author"]))
+        return {"ok":True}
+review_room.queue_routes(app,P)

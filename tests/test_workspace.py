@@ -61,6 +61,15 @@ class Workspace(unittest.TestCase):
         self.u = "/api/projects/" + self.id
         self.file = dict(path="note.txt", text="hello", rev=1)
 
+    def test_shell_manifest_expires_with_worker(self):
+        manifest = {"python": "3.12.16", "image": worker.PYTHON}
+        self.assertEqual(self.a.get("/api/me").json()["runtimeTools"], {})
+        self.assertIsNone(manage.take(privacy.announce({"tools": manifest})))
+        self.assertEqual(self.a.get("/api/me").json()["runtimeTools"], manifest)
+        with s.db(True) as conn:
+            conn.execute("UPDATE worker SET seen=seen-46")
+        self.assertEqual(self.a.get("/api/me").json()["runtimeTools"], {})
+
     def test_roles(self):
         for path in ("", "/export", "/versions/1", "/jobs", "/model-status"):
             self.assertEqual(self.b.get(self.u + path).status_code, 404)
@@ -238,7 +247,7 @@ class Workspace(unittest.TestCase):
 
     def test_worker_leases_separate_projects_and_reject_late_policy_change(self):
         cfg = {"claude": "demo"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         other = "/api/projects/" + self.b.post(
             "/api/projects", json={"title": "Остров"}
         ).json()["id"]
@@ -248,7 +257,7 @@ class Workspace(unittest.TestCase):
                 provider="claude", recipient="Anthropic", model="demo", path="main.py",
                 confirm=True, rev=1, question="Второй клиент",
             )).raise_for_status()
-            a, b = manage.take(cfg), manage.take(cfg)
+            a, b = manage.take(worker.privacy.announce(cfg)), manage.take(worker.privacy.announce(cfg))
             self.assertNotIn("Второй клиент", a["payload"])
             self.assertIn("Второй клиент", b["payload"])
             marker = "Приватная запись · anna@example.invalid"
@@ -657,7 +666,7 @@ class Workspace(unittest.TestCase):
 
     def test_exact_destination_required_before_reservation(self):
         cfg = {"claude": "first"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         with (
             patch.dict(os.environ, CLOUD_USERS="anna", OLLAMA_URL="http://localhost:11434"),
             patch.object(assist, "ollama") as ollama,
@@ -672,7 +681,7 @@ class Workspace(unittest.TestCase):
                 for choice in ({}, dict(target, model="changed"), dict(target, recipient="another")):
                     self.assertEqual(self.a.post(self.u + "/ask", json=base | choice).status_code, 409)
                 if provider == "claude":
-                    manage.take({"claude": "new"})
+                    manage.take(worker.privacy.announce({"claude": "new"}))
                 else:
                     os.environ["OLLAMA_URL"] = "http://other:11434"
                 self.assertEqual(self.a.post(self.u + "/ask", json=base | target).status_code, 409)
@@ -692,7 +701,7 @@ class Workspace(unittest.TestCase):
             path=path, rev=2, question="Сводка для " + contacts[2], provider="claude",
             recipient="Anthropic", model="demo", confirm=True,
         )
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         with patch.dict(os.environ, CLOUD_USERS="anna", OLLAMA_URL="http://localhost:11434",
                         OLLAMA_MODEL="demo"), patch("urllib.request.build_opener") as opener:
             reviewed = self.reviewed(self.a, self.u, task)
@@ -708,7 +717,7 @@ class Workspace(unittest.TestCase):
                 self.assertEqual(self.a.post(self.u + "/ask", json=modified).status_code, 409)
             self.assertEqual(self.a.get(self.u).json()["today"], 0)
             self.a.post(self.u + "/ask", json=reviewed).raise_for_status()
-            job = manage.take(cfg)
+            job = manage.take(worker.privacy.announce(cfg))
             privacy.check_dispatch(job)
             self.assertEqual(job["payload"], assist.prompt(preview["path"], preview["body"], preview["question"]))
             for value in contacts:
@@ -737,24 +746,24 @@ class Workspace(unittest.TestCase):
         path = "profile.txt"
         task = dict(path=path, rev=2, question="Сводка", provider="claude",
                     recipient="Anthropic", model="demo", confirm=True)
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         self.a.put(self.u + "/files", json=dict(path=path, text="a@example.org", rev=1)).raise_for_status()
         with patch.dict(os.environ, CLOUD_USERS="anna"):
             reviewed = self.reviewed(self.a, self.u, task)
             self.a.post(self.u + "/ask", json=reviewed).raise_for_status()
             # The new text has the same redacted form. The approved source still changed.
             with patch.object(s, "read", return_value={path: "b@example.org"}):
-                self.assertIsNone(manage.take(cfg))
+                self.assertIsNone(manage.take(worker.privacy.announce(cfg)))
             self.a.post(self.u + "/ask", json=reviewed).raise_for_status()
             with s.db(True) as c:
                 job = c.execute("SELECT * FROM jobs WHERE status='queued'").fetchone()
                 digest = assist.approval(job, "a@example.org")
                 c.execute("UPDATE job_approvals SET digest=? WHERE id=?", (digest, job["id"]))
-            self.assertIsNone(manage.take(cfg))
+            self.assertIsNone(manage.take(worker.privacy.announce(cfg)))
 
     def test_local_only_paths_and_queue_recheck(self):
         cfg = {"claude": "demo"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         path = "docs/Конфиденциально/заявка.md"
         self.a.put(self.u + "/files", json=dict(path=path, text="текст", rev=1)).raise_for_status()
         self.assertIn(path, self.a.get(self.u).json()["local_only"])
@@ -776,9 +785,10 @@ class Workspace(unittest.TestCase):
             task.update(path="main.py")
             self.a.post(self.u + "/ask", json=self.reviewed(self.a, self.u, task)).raise_for_status()
             with patch.dict(os.environ, WORKSPACE_LOCAL_ONLY_PATHS="reports;main.py"):
-                self.assertIsNone(manage.take(cfg))
+                self.assertIsNone(manage.take(worker.privacy.announce(cfg)))
+            manage.take(worker.privacy.announce(cfg))
             self.a.post(self.u + "/ask", json=self.reviewed(self.a, self.u, task)).raise_for_status()
-            job = manage.take(cfg)
+            job = manage.take(worker.privacy.announce(cfg))
             with patch.dict(os.environ, WORKSPACE_LOCAL_ONLY_PATHS="main.py"):
                 with self.assertRaises(ValueError):
                     worker.execute(job, cfg)
@@ -790,7 +800,7 @@ class Workspace(unittest.TestCase):
 
     def test_cloud_consent_is_specific_and_required_for_legacy_jobs(self):
         cfg = {"claude": "chosen"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         with patch.dict(os.environ, CLOUD_USERS="anna", DAILY_CLOUD_TASKS="10"):
             for sql in (
                 "DELETE FROM job_approvals",
@@ -802,22 +812,22 @@ class Workspace(unittest.TestCase):
                 self.ask("claude").raise_for_status()
                 with s.db(True) as c:
                     c.execute(sql)
-                self.assertIsNone(manage.take(cfg))
+                self.assertIsNone(manage.take(worker.privacy.announce(cfg)))
                 self.assertEqual(self.a.get(self.u + "/jobs").json()[0]["status"], "failed")
             self.ask("claude").raise_for_status()
             with patch.object(s, "read", return_value={"main.py": "changed"}):
-                self.assertIsNone(manage.take(cfg))
+                self.assertIsNone(manage.take(worker.privacy.announce(cfg)))
             self.ask("claude").raise_for_status()
             with patch.object(s, "read") as read:
-                self.assertIsNone(manage.take({"claude": "different"}))
+                self.assertIsNone(manage.take(worker.privacy.announce({"claude": "different"})))
                 read.assert_not_called()
 
     def test_worker_rechecks_selected_model_and_log_omits_contents(self):
         cfg = {"claude": "chosen"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         with patch.dict(os.environ, CLOUD_USERS="anna"), patch.object(worker.subprocess, "Popen") as run:
             self.ask("claude").raise_for_status()
-            job = manage.take(cfg)
+            job = manage.take(worker.privacy.announce(cfg))
             self.assertEqual(job["model"], "chosen")
             for model in (None, "other"):
                 with self.assertRaises(ValueError):
@@ -854,7 +864,7 @@ class Workspace(unittest.TestCase):
 
     def test_cloud(self):
         cfg = {"claude": "test"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         with patch.dict(os.environ, CLOUD_USERS="", DAILY_CLOUD_TASKS="1"):
             self.assertEqual(self.ask("claude").status_code, 503)
             os.environ["CLOUD_USERS"] = "anna,boris"
@@ -864,7 +874,7 @@ class Workspace(unittest.TestCase):
             self.assertEqual(self.ask("claude", self.b).status_code, 403)
             self.assertEqual(self.ask("claude", confirm=False).status_code, 403)
             self.ask("claude").raise_for_status()
-            job = manage.take(cfg)
+            job = manage.take(worker.privacy.announce(cfg))
             self.assertNotIn("settings.json", job["payload"])
             self.assertIn("greet", job["payload"])
             result = worker.parse(
@@ -890,9 +900,9 @@ class Workspace(unittest.TestCase):
             ),
             patch.object(assist, "ollama", return_value=("ok", 1, 1, None)) as ollama,
         ):
-            manage.take(dict.fromkeys(assist.CLOUD, "first"))
+            manage.take(worker.privacy.announce(dict.fromkeys(assist.CLOUD, "first")))
             shown = self.a.get("/api/me").json()["providers"]
-            manage.take(dict.fromkeys(assist.CLOUD, "second"))
+            manage.take(worker.privacy.announce(dict.fromkeys(assist.CLOUD, "second")))
             os.environ["OLLAMA_MODEL"] = "second"
             with patch.object(s, "read", wraps=s.read) as read:
                 for provider in (*assist.CLOUD, "ollama"):
@@ -911,18 +921,18 @@ class Workspace(unittest.TestCase):
             self.ask("ollama").raise_for_status()
             self.assertEqual(ollama.call_args.args[0], "second")
             self.ask("claude").raise_for_status()
-            self.assertIsNone(manage.take({"claude": "third"}))
+            self.assertIsNone(manage.take(worker.privacy.announce({"claude": "third"})))
             job = self.a.get(self.u + "/jobs").json()[0]
             self.assertEqual((job["model"], job["status"]), ("second", "failed"))
 
     def test_cloud_access_rechecked_before_dispatch(self):
         cfg = {"claude": "test"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         with patch.dict(os.environ, CLOUD_USERS="anna", DAILY_CLOUD_TASKS="2"):
             for change in ({"CLOUD_USERS": "boris"}, {"DAILY_CLOUD_TASKS": "0"}):
                 self.ask("claude").raise_for_status()
                 with patch.dict(os.environ, change), patch.object(s, "read") as read:
-                    self.assertIsNone(manage.take(cfg))
+                    self.assertIsNone(manage.take(worker.privacy.announce(cfg)))
                     read.assert_not_called()
                 self.assertEqual(
                     self.a.get(self.u + "/jobs").json()[0]["status"], "failed"
@@ -961,7 +971,7 @@ class Workspace(unittest.TestCase):
 
     def test_cloud_usage_requires_worker_and_never_counts_a_retry_twice(self):
         cfg = {"claude": "test"}
-        manage.take(cfg)
+        manage.take(worker.privacy.announce(cfg))
         with patch.dict(os.environ, CLOUD_USERS="anna", DAILY_CLOUD_TASKS="2"):
             task = dict(
                 provider="claude", confirm=True, question="help", rev=1, path="main.py"
@@ -971,7 +981,7 @@ class Workspace(unittest.TestCase):
             )
             self.assertEqual(self.a.get(self.u).json()["cloudToday"], 0)
             self.ask("claude").raise_for_status()
-            job = manage.take(cfg)
+            job = manage.take(worker.privacy.announce(cfg))
             self.assertFalse(
                 manage.finish(dict(job, lease="stale", result=["text", 1, 2, 1]))
             )
@@ -985,7 +995,7 @@ class Workspace(unittest.TestCase):
             )
             self.assertEqual((usage["requests"], usage["priced"]), (1, 0))
             self.ask("claude").raise_for_status()
-            job = manage.take(cfg)
+            job = manage.take(worker.privacy.announce(cfg))
             self.assertTrue(manage.finish(dict(job, result=["text", 0, 4, 0.02])))
             usage = self.a.get(self.u).json()["usage"][0]
             self.assertEqual(

@@ -42,7 +42,7 @@ def transmitted(path, body, question, mask_contacts):
 
 
 def dispatch_digest(job):
-    fields = ("id", "provider", "model", "mask_contacts", "payload")
+    fields = ("privacy_policy", "id", "provider", "model", "mask_contacts", "payload")
     if "source_paths" in job:
         fields += ("source_paths",)
     encoded = json.dumps([job[key] for key in fields], ensure_ascii=False)
@@ -52,6 +52,8 @@ def dispatch_digest(job):
 def check_dispatch(job):
     """The host validates the final text before constructing any cloud command."""
     try:
+        if job.get("privacy_policy") != policy_id():
+            raise ValueError()
         mode = job["mask_contacts"]
         if type(mode) is not bool or job["delivery_digest"] != dispatch_digest(job):
             raise ValueError()
@@ -75,3 +77,18 @@ def check_dispatch(job):
                 raise ValueError()
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError("Требуется повторная проверка передачи") from exc
+
+
+def policy_id():
+    """Version the outbound rules and effective prefixes, not user content."""
+    prefixes = sorted({
+        unicodedata.normalize("NFKC", p.strip()).casefold().strip("/")
+        for p in os.getenv("WORKSPACE_LOCAL_ONLY_PATHS", "").split(";") if p.strip()
+    })
+    rules = ["policy-v2", sorted(_MARKERS), prefixes,
+             [(rx.pattern, rx.flags) for rx in (_MAIL, _HANDLE, _PHONE)]]
+    return hashlib.sha256(json.dumps(rules).encode()).hexdigest()
+
+
+def announce(providers):
+    return {**providers, "privacy_policy": policy_id()}

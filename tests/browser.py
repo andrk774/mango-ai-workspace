@@ -45,9 +45,11 @@ with tempfile.TemporaryDirectory() as tmp:
         worker_once()
 
     def announce(model):
+        sys.path.insert(0, str(root))
+        import privacy
         subprocess.run(
             [sys.executable, "manage.py", "take"],
-            input=json.dumps({"claude": model}),
+            input=json.dumps(privacy.announce({"claude": model})),
             text=True, env=env, cwd=root, check=True, capture_output=True,
         )
 
@@ -113,6 +115,100 @@ with tempfile.TemporaryDirectory() as tmp:
                 submit()
                 page.wait_for_selector("#code")
                 snap("editor")
+                act("navigate")
+                act("guardPanel")
+                page.click("#dialogForm [type=submit]")
+                page.wait_for_selector('#sampleOut:has-text("Пропуски")')
+                act("close")
+                act("navigate")
+                act("lineTools")
+                before=page.input_value("#code")
+                page.fill("#rowTarget","2")
+                page.click("#moveRows")
+                page.click("#undoRows")
+                assert page.input_value("#code")==before
+                act("navigate")
+                act("skillQueue")
+                page.wait_for_selector("#queue")
+                act("close")
+                act("navigate")
+                act("tutorPanel")
+                page.click("#tCheck")
+                page.fill("#tDraft", page.input_value("#tDraft").replace(">= 0", "> 0"))
+                page.click("#tCheck")
+                page.fill("#tStop", "Конец списка значений")
+                page.fill("#tEdge", "Пустой список или только нули")
+                page.check("#tShare")
+                page.click("#tSend")
+                page.wait_for_selector('#tStatus:has-text("Принято")')
+                act("close")
+                act("navigate")
+                act("studioPanel")
+                page.set_input_files("#flowCopy",dict(name="Flow-Review.json",mimeType="application/json",buffer=b'{"format":"mango-flow-review-1","revision":"a","profiles":[{"board":"x","label":"test","allowed":{}}],"board":"x","nodes":[{"id":1,"type":"dht","unit":"mA","pins":[1]}],"edges":[],"lines":{"7":1}}'))
+                page.wait_for_selector('#flowReport:has-text("недоступен GPIO")')
+                page.fill("#buildRev","a")
+                page.fill("#inoError","test.ino:7:1: error")
+                page.click("#findPart")
+                page.wait_for_selector('#partInfo:has-text("#1 dht")')
+                page.click("summary:has-text('Дневник измерений')")
+                page.fill("#meterRows","ms,A\n0,15")
+                page.fill("#labNotes","Наблюдение в лаборатории")
+                page.click("#labPreview")
+                page.wait_for_selector('dialog pre:has-text("Наблюдение в лаборатории")')
+                act("close")
+                act("navigate")
+                act("reviewRoom")
+                page.wait_for_selector("#roomVersion")
+                page.locator("[data-show-file]").first.click()
+                page.click("#projectLine")
+                page.wait_for_selector('#modal [role=alert]:has-text("Выбранная строка")')
+                page.click("#backReview")
+                page.click("#followRoom")
+                page.wait_for_selector('#followLines:has-text("▶")')
+                page.click("#endFollow")
+                act("navigate")
+                act("readPanel")
+                page.check("#readerOn")
+                page.fill("#seekLine","1")
+                submit()
+                page.wait_for_selector("#cursorView")
+                assert page.evaluate("""() => {
+                    const c=document.querySelector('#code');
+                    c.select();
+                    const data=new DataTransfer();
+                    data.setData('text/plain','new');
+                    return !c.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));
+                }""")
+                page.evaluate("document.querySelector('#code').setSelectionRange(0,0)")
+                act("navigate")
+                act("junit")
+                def report(key, cases):
+                    page.set_input_files(f'input[name="{key}"]', dict(
+                        name="report.xml",mimeType="application/xml",
+                        buffer=("<testsuite>"+cases+"</testsuite>").encode()))
+                report("baseline",'<testcase name="gone"/><testcase name="later"/>')
+                report("current",'<testcase name="later"><skipped review-by="2022-01-01"/></testcase>'
+                    '<testcase name="one" time="3"><failure message="&lt;img&gt;"/></testcase>'
+                    '<testcase name="two" time="2"><failure message="&lt;img&gt;"/></testcase>')
+                page.click("#dialogForm [type=submit]")
+                page.wait_for_selector("#resultsJUnit li")
+                result=page.locator("#resultsJUnit").inner_text()
+                assert all(x in result for x in ("Исчезли из отчёта · 1","gone","Пропущены · 1","later",
+                   "Просрочен пересмотр · 1","100 %","<img> · 2")),result
+                assert page.locator("#resultsJUnit img").count()==0
+                report("current","")
+                page.click("#dialogForm [type=submit]")
+                page.wait_for_selector('#resultsJUnit:has-text("Тесты не найдены")')
+                act("close")
+                act("navigate")
+                act("inspectData")
+                page.select_option("#dialogForm [name=mode]", "lang")
+                page.fill("#dialogForm [name=original]", '{"header":"<img>{name}"}')
+                page.fill("#dialogForm [name=second]", '{"header":"{n}"}')
+                page.click("#dialogForm [type=submit]")
+                page.wait_for_selector('#inspectorRows:has-text("Подстановки")')
+                assert not page.locator("#inspectorRows img").count()
+                act("close")
                 # Check GitHub input locally and keep the browser off external services.
                 github_requests = []
 
@@ -258,8 +354,18 @@ with tempfile.TemporaryDirectory() as tmp:
                 act("save")
                 page.wait_for_selector('.minor:has-text("Версия 2")')
                 act("versions")
+                act("timeline")
+                page.click("dialog details summary")
+                page.click('[data-delta="2"]')
+                page.wait_for_selector("#deltas .entry")
+                page.check("#hideIndent")
+                page.click("#invertFile")
+                page.wait_for_selector("pre.diff")
+                act("close")
+                act("versions")
                 act("compare", "1")
                 page.wait_for_selector("pre.diff")
+                assert "изменится · 1" in page.inner_text("#diffTotals")
                 snap("history")
                 submit()
                 page.wait_for_selector('.minor:has-text("Версия 3")')
@@ -370,6 +476,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 act("navigate")
                 act("checks")
                 page.wait_for_selector('dialog:has-text("Замечаний нет")')
+                act("schemas")
+                page.click("#dialogForm [type=submit]")
+                page.wait_for_selector('#dbResult:has-text("Прирост базы")')
+                act("close")
+                act("navigate")
+                act("checks")
+                act("explainPy")
+                page.wait_for_selector('dialog:has-text("Эвристические подсказки")')
                 act("close")
                 act("settings")
                 act("editSettings")
@@ -454,6 +568,21 @@ with tempfile.TemporaryDirectory() as tmp:
                 page.once("dialog",lambda d:d.dismiss())
                 assert not page.evaluate('allowSave()')
                 page.evaluate('historyRows[0].status="done"')
+                page.evaluate('historyRows[0].answer="TODO contact@example.org source-missing.py";renderJobs()')
+                act("advice",page.evaluate('historyRows[0].id'))
+                page.wait_for_selector("#adviceText")
+                assert page.input_value("#missingPath")=="source-missing.py"
+                page.fill("#repro","call foo(123)")
+                page.fill("#actual","ValueError demo@example.org")
+                page.click("#reportIssue")
+                page.wait_for_selector('dialog pre:has-text("ValueError [email]")')
+                assert "demo@example.org" not in page.inner_text("dialog")
+                act("close")
+                act("advice",page.evaluate('historyRows[0].id'))
+                page.click("#publishAnswer")
+                page.wait_for_selector('dialog pre:has-text("[email]")')
+                assert "contact@example.org" not in page.inner_text("dialog")
+                act("close")
                 page.evaluate('''() => {const j=historyRows[0];j.answer="```py\\nx=1\\n```\\n```py\\nx=2\\n```";modelProposal(j)}''')
                 page.select_option("#which","2")
                 assert page.input_value('#dialogForm textarea')=="x=2"

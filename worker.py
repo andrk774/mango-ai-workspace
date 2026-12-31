@@ -47,6 +47,44 @@ for k,v in job['files'].items():
  with p.open('x') as f:f.write(v)
 for key,value in [('CPU',8),('AS',128*1024**2),('FSIZE',65536),('NOFILE',64),('CORE',0)]:
  resource.setrlimit(getattr(resource,'RLIMIT_'+key),(value,value))
+import time,stat,hashlib
+root=Path('/sys/fs/cgroup')
+def snapshot():
+ files={}
+ # Do not follow symlinks or open special files, even after the command.
+ try:
+  for top,dirs,names in os.walk('/job',followlinks=False):
+   for leaf in names:
+    path=Path(top)/leaf
+    name=str(path.relative_to('/job'))
+    if len(files)>=700 or len(name)>256: return files,True
+    if not stat.S_ISREG(path.lstat().st_mode):
+     files[name]='special'
+     continue
+    fd=os.open(path,os.O_NOFOLLOW|os.O_NONBLOCK|os.O_RDONLY)
+    with os.fdopen(fd,'rb') as f:
+     if stat.S_ISREG(os.fstat(fd).st_mode):
+      files[name]=hashlib.sha256(f.read(1048576)).digest()
+  return files,False
+ except (OSError,ValueError):
+  return files,True
+def sample():
+ try:
+  stat=dict(x.split() for x in (root/'cpu.stat').read_text().splitlines())
+  series.append([int((time.monotonic()-now)*1000),int((root/'memory.current').read_text()),int(stat['throttled_usec'])])
+ except (OSError,ValueError,KeyError):pass
+def watch():
+ while not done.wait(.15) and len(series)<150:sample()
+before,_=snapshot()
+now=time.monotonic()
+series=[]
+done=threading.Event()
+timer=threading.Thread(target=watch,daemon=True)
+sample()
+timer.start()
+disk=os.statvfs('/job')
+zone=job.get('tz','UTC0')
+if zone not in ('UTC0','MSK-3','EST5'):sys.exit(2)
 output = ['','']
 def collect(pipe,i):
  first,tail=b'',b''
@@ -60,20 +98,28 @@ def collect(pipe,i):
 with tempfile.TemporaryFile(dir='/job') as src:
  src.write(job.get('stdin','').encode())
  src.seek(0)
- r=subprocess.Popen(['/bin/sh','-c',job['command']],stdin=src,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env={'HOME':'/job','TMPDIR':'/job','PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'})
+ r=subprocess.Popen(['/bin/sh','-c',job['command']],stdin=src,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env={'TZ':zone,'HOME':'/job','TMPDIR':'/job','PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'})
  t=threading.Thread(target=collect,args=(r.stderr,1))
  t.start()
  collect(r.stdout,0)
  t.join()
- print(json.dumps([r.wait(),output[0][0],output[1][0],any(x[1] for x in output),sys.version.split()[0]]))
+ code=r.wait()
+ done.set()
+ timer.join()
+ sample()
+ after,partial=snapshot()
+ changed={k:'удалён' if k not in after else 'создан' if k not in before else 'изменён' for k in sorted(before.keys() | after.keys()) if before.get(k)!=after.get(k)}
+ details=dict(tz=zone,series=series,diskFree=disk.f_bavail*disk.f_frsize,partial=partial,changed=changed)
+ print(json.dumps([code,output[0][0],output[1][0],any(x[1] for x in output),sys.version.split()[0],details]))
 """
 
 
 def preflight():
     args = build("maw-probe-" + secrets.token_hex(12), "shell", {})
-    result = subprocess.run(args[:-1] + [CHECK], stdin=subprocess.DEVNULL, timeout=20)
+    result = subprocess.run(args[:-1] + [CHECK+"import sys; print(sys.version.split()[0])"],stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
     if result.returncode:
         raise RuntimeError("Терминал заблокирован. Проверьте cgroup v2, memory.max ≤ 192 МиБ и pids.max ≤ 12.")
+    return {"python":result.stdout.decode().strip(),"image":PYTHON}
 
 
 def isolated(key, network):
@@ -140,10 +186,10 @@ def parse(key, output):
 
 def parse_output(key, output):
     if key == "shell":
-        code, out, err, truncated, version = json.loads(output)
+        code, out, err, truncated, version,*stats = json.loads(output)
         text = "\n".join(filter(None, (out, err, "Вывод сокращён, показаны начало и конец." if truncated else "", f"Код выхода: {code}")))
         return (text, None, None, 0, dict(stdout=out, stderr=err, truncated=truncated,
-                python=version, image=PYTHON, exit=code, memoryMiB=192, pids=12, cpus=0.5))
+                telemetry=stats[0] if stats else {},python=version, image=PYTHON, exit=code, memoryMiB=192, pids=12, cpus=0.5))
     if key == "codex":
         events = [json.loads(line) for line in output.splitlines() if line.strip()]
         text = "\n".join(
@@ -372,12 +418,13 @@ def run(container=None, once=False):
     subprocess.run(
         ["docker", "image", "inspect", PYTHON], check=True, stdout=subprocess.DEVNULL
     )
-    preflight()
+    tools=preflight()
     while True:
         cfg = available()
+        cfg["tools"]=tools
         cfg["runtime"]=os.getenv("WORKSPACE_RUNTIME","")
         try:
-            job = invoke("take", cfg)
+            job = invoke("take", privacy.announce(cfg))
             if job:
                 report = {"id": job["id"], "lease": job["lease"]}
                 try:

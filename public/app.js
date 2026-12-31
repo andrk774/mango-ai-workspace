@@ -112,6 +112,7 @@ function clearProjectView(keepDrafts = false) {
   if (!keepDrafts) {
     drafts.clear();
     retries.clear();
+    lastTransfer=null;priorBundle=null;savedAdvice.clear();
   }
   navBack.length = navFuture.length = 0;
   unreadJobs.clear();
@@ -239,6 +240,7 @@ function render() {
 function sync() {
   const code = $("#code");
   if (!code) return;
+  updateCursor(code);
   const lines = code.value.split("\n").length;
   if ($(".nums").dataset.n != lines) {
     $(".nums").textContent = Array.from(
@@ -320,7 +322,7 @@ function jobTiming(j) {
   if (!j.metrics) return "";
   try {
     const m=JSON.parse(j.metrics), n=(v,s)=>Number.isFinite(v)&&v>=0?`${Math.round(v*10)/10} ${s}`:"не измерено";
-    return `<small>Запрос: ${n(m.request_ms,"мс")} · загрузка: ${n(m.load_ms,"мс")} · decode: ${n(m.decode_tokens_per_second,"ток/с")} · TTFT не измерено (ответ целиком)</small>`;
+    return `<small>Запрос: ${n(m.request_ms,"мс")} · загрузка: ${n(m.load_ms,"мс")} · decode: ${n(m.decode_tokens_per_second,"ток/с")} · оценка и реальные токены ${n(m.estimate,"")} / ${n(m.actual,"")} · TTFT не измерено (ответ целиком)</small>`;
   } catch { return ""; }
 }
 function renderJobs() {
@@ -359,7 +361,7 @@ function renderJobs() {
     ? messages
         .map(
           (j) =>
-            `<div class="bubble mine multiline"><small>${esc(j.author)} · v${j.rev}</small>${esc(j.prompt)}</div><div class="bubble multiline"><small>${esc(modelLabel(j.provider, j.model))} · ${stamp(j.created)}</small>${esc(jobAnswer(j))}${jobTiming(j)}${stop(j)}${offer(j) ? btn("proposal", "Проверить правку", "Branch", j.id) : ""}${j.author === me.user && !["queued", "running"].includes(j.status) ? mini("erase", "Удалить диалог", "Trash2", j.id) : ""}</div>`,
+            `<div class="bubble mine multiline"><small>${esc(j.author)} · v${j.rev}</small>${esc(j.prompt)}</div><div class="bubble multiline"><small>${esc(modelLabel(j.provider, j.model))} · ${stamp(j.created)}</small>${esc(jobAnswer(j))}${jobTiming(j)}${j.status==="done"&&j.answer?btn("advice","Разобрать ответ","",j.id):""}${stop(j)}${offer(j) ? btn("proposal", "Проверить правку", "Branch", j.id) : ""}${j.author === me.user && !["queued", "running"].includes(j.status) ? mini("erase", "Удалить диалог", "Trash2", j.id) : ""}</div>`,
         )
         .join("")
     : `<div class="intro">${ico("Spark", "stars")}<h2>Разберём файл?</h2><p>Локальная проверка находит функции, ошибки синтаксиса Python и заметки TODO без отправки кода в сеть.</p></div><div class="suggestions">${quick}${btn("plugins", "Все расширения", "Boxes")}</div>`;
@@ -438,7 +440,7 @@ async function compare(args, text, label, onApply) {
     .join("\n");
   dialog(
     label,
-    `<p class="muted">${esc(text)}</p>${diff.partial ? '<p class="warn">Просмотр сокращён. Проверьте весь файл перед заменой.</p>' : ""}<pre class="diff">${html || "Нет изменений"}</pre>` +
+    `<p class="muted">${esc(text)}</p><p id="diffTotals">Файлов добавится · ${diff.added}, удалится · ${diff.removed}, изменится · ${diff.changed}</p>${diff.partial ? '<p class="warn">Просмотр сокращён. Проверьте весь файл перед заменой.</p>' : ""}<pre class="diff">${html || "Нет изменений"}</pre>` +
       (diff.partial && typeof args.text === "string"
         ? `<details><summary>Полный новый текст</summary><pre>${esc(args.text)}</pre></details>`
         : ""),
@@ -601,10 +603,13 @@ function newProject(a) {
     });
   }
 }
+function nextExpiry() {
+  return (project?.versions||[]).filter(v=>v.rev>1 && v.rev<=project.rev+1-30 && v.label==null).map(v=>"v"+v.rev).join(", ");
+}
 function versions() {
   dialog(
     "История версий",
-    `<p class="muted">Первая копия, до 5 меток и последние 30 версий. Восстановление создаёт новую версию.</p>${btn("versionTools", "Действия с версиями", "Branch")}${project.versions.map((v) => `<div class="spread entry"><div><b>v${v.rev} · ${esc(v.label || v.note)}</b><small>${stamp(v.ts)} · ${esc(v.author)}</small></div>${v.rev !== project.rev ? btn("compare", "Сравнить", "Branch", v.rev) : '<span class="capsule">Сейчас</span>'}</div>`).join("")}`,
+    `<p class="muted">Первая копия, до 5 меток и последние 30 версий. Восстановление создаёт новую версию.</p>${nextExpiry()?`<p class="warn">При следующем сохранении исчезнет ${nextExpiry()}. Закрепите нужный снимок меткой.</p>`:""}${btn("timeline","Активность по папкам")}${btn("versionTools", "Действия с версиями", "Branch")}${project.versions.map((v) => `<div class="spread entry"><div><b>v${v.rev} · ${esc(v.label || v.note)}</b><small>${stamp(v.ts)} · ${esc(v.author)}</small></div>${v.rev !== project.rev ? btn("compare", "Сравнить", "Branch", v.rev) : '<span class="capsule">Сейчас</span>'}</div>`).join("")}`,
   );
 }
 function members() {
@@ -740,6 +745,7 @@ async function act(a, id) {
     location.assign(url("/export?rev=" + project.rev));
     return;
   }
+  if (a === "timeline") return timelineView();
   if (a === "versions") return versions();
   if (a === "compare")
     return compare(
@@ -835,8 +841,9 @@ async function proposal(text) {
     await change(original, text);
   });
 }
+let lastTransfer=null;
 async function task(form, d, options = {}, approved = false) {
-  if (dirty()) throw Error("Сначала сохраните файл");
+  if (dirty()) throw Error("Сначала сохраните файл · "+path);
   if (active() || askPending)
     throw Error("Дождитесь ответа или отмените текущее задание");
   const shell = form.id === "run";
@@ -846,7 +853,7 @@ async function task(form, d, options = {}, approved = false) {
   if (!question.trim()) throw Error("Введите текст");
   const tick = epoch;
   const data = { ...options, provider, question, path, rev: project.rev, confirm: true };
-  if (shell && !approved && !confirm(`Выполнить в одноразовом контейнере без сети?\n${question}\nВывод видят участники проекта.`))
+  if (shell && !approved && !confirm(`Выполнить в одноразовом контейнере без сети?\n${question}\nВывод видят участники проекта.${shellSnapshot(Object.keys(project.files))}`))
     return;
   if (!shell && provider !== "local") {
     if (project.local_only?.includes(path) || data.paths?.some((key) => project.local_only?.includes(key)))
@@ -872,7 +879,7 @@ async function task(form, d, options = {}, approved = false) {
       `<div class="entry"><small>Получатель</small><b>${esc(data.recipient)} · ${esc(me.names[provider])}</b>
         <small>Модель</small><b>${esc(data.model)}</b></div>
       <label class="row"><input type="checkbox" id="maskContacts" checked>Скрыть контакты перед отправкой</label>
-      <small id="maskStatus" role="status"></small>
+      <small id="maskStatus" role="status"></small><small id="redactions"></small><div id="previousPreview"></div>
       <div class="entry"><small>Файл целиком · версия ${data.rev}</small><b id="sendPath"></b>
         <details><summary>Показать содержимое</summary><pre id="sendBody"></pre></details></div>
       <div class="entry"><small>Ваш вопрос</small><p id="sendQuestion" class="multiline"></p></div>
@@ -882,6 +889,8 @@ async function task(form, d, options = {}, approved = false) {
       async () => {
         if (!current() || $("#maskContacts").checked !== data.mask_contacts)
           throw Error("Выбор изменился. Закройте окно и проверьте запрос заново.");
+        lastTransfer={project:project.id,path:data.path,hide:toggle.checked,recipient:data.recipient+" · "+data.model,
+          lines:($("#sendBody").textContent+"\n"+$("#sendQuestion").textContent).split("\n")};
         modal.close();
         try {
           await sendTask(form, data, tick);
@@ -898,6 +907,26 @@ async function task(form, d, options = {}, approved = false) {
       $("#sendPath").textContent = hide ? preview.path : data.path;
       $("#sendBody").textContent = hide ? preview.body : project.files[data.path];
       $("#sendQuestion").textContent = hide ? preview.question : data.question;
+      const shown=$("#sendBody").textContent;
+      const all=[shown,$("#sendQuestion").textContent,$("#sendPath").textContent].join("\n");
+      const raw=[project.files[data.path],data.question,data.path].join("\n");
+      const changes=token=>Math.max(0,all.split(token).length-raw.split(token).length);
+      $("#redactions").textContent=`Заменено в файле, пути и вопросе · почта ${changes("[email]")}, телефоны ${changes("[телефон]")}, контакты ${changes("[контакт]")}`;
+      const recipient=data.recipient+" · "+data.model;
+      const previous=$("#previousPreview");
+      previous.replaceChildren();
+      if(lastTransfer?.project===project.id && lastTransfer.path===data.path && lastTransfer.hide===hide){
+        const counts=new Map();
+        for(const line of lastTransfer.lines)counts.set(line,(counts.get(line)||0)+1);
+        const lines=(shown+"\n"+$("#sendQuestion").textContent).split("\n");
+        const inserted=lines.filter(line=>{
+          if(!counts.get(line))return true;
+          counts.set(line,counts.get(line)-1);
+          return false;
+        });
+        const target=lastTransfer.recipient!==recipient?"Получатель изменился · "+lastTransfer.recipient+" → "+recipient:"Получатель прежний";
+        previous.innerHTML=`<details><summary>${esc(target)}. Новых строк · ${inserted.length}</summary><pre class="plus">${esc(inserted.join("\n"))}</pre></details>`;
+      }
       $("#maskStatus").textContent = !hide
         ? "Модель получит исходный текст вместе с контактами."
         : preview.changed ? "В показанной копии скрыты найденные контакты. Исходник сохранён."
@@ -998,7 +1027,7 @@ document.addEventListener("change", (e) => {
   if (e.target.name === "provider") selected = e.target.value;
 });
 document.addEventListener("keydown", (e) => {
-  if (!project || modal.open) return;
+  if (!project || modal.open || e.isComposing || e.keyCode === 229) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
     if (writable() && dirty()) $("[data-a=save]").click();

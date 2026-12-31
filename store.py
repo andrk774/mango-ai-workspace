@@ -16,6 +16,7 @@ HOME = Path(os.getenv("WORKSPACE_HOME", Path(__file__).parent / "var")).absolute
 SECURE = os.getenv("WORKSPACE_HTTPS", "0") == "1"
 COOKIE = "__Host-maw" if SECURE else "maw_local"
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS drain(id INTEGER PRIMARY KEY CHECK(id=1));
 CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,salt TEXT,secret TEXT);
 CREATE TABLE IF NOT EXISTS links(name TEXT PRIMARY KEY REFERENCES users,issuer TEXT,subject TEXT,UNIQUE(issuer,subject));
 CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,name TEXT REFERENCES users,expires INTEGER);
@@ -24,6 +25,14 @@ CREATE TABLE IF NOT EXISTS attempts(addr TEXT PRIMARY KEY,hits INTEGER,expires I
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT,owner TEXT REFERENCES users,rev INTEGER,source TEXT,updated INTEGER,tools TEXT);
 CREATE TABLE IF NOT EXISTS members(project TEXT REFERENCES projects ON DELETE CASCADE,name TEXT REFERENCES users,role TEXT CHECK(role IN ('edit','read')),PRIMARY KEY(project,name));
 CREATE TABLE IF NOT EXISTS versions(project TEXT REFERENCES projects ON DELETE CASCADE,rev INTEGER,body BLOB,author TEXT,ts INTEGER,note TEXT,PRIMARY KEY(project,rev));
+CREATE TABLE IF NOT EXISTS proposals(project TEXT, rev INTEGER, author TEXT, task TEXT, ts INTEGER,
+ PRIMARY KEY(project,author), FOREIGN KEY(project,rev) REFERENCES versions(project,rev) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS delegates(project TEXT, rev INTEGER, reviewer TEXT, replacement TEXT, PRIMARY KEY(project,rev,reviewer),
+ FOREIGN KEY(project,rev,reviewer) REFERENCES reviews(project,rev,reviewer) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS reviews(project TEXT,rev INTEGER,reviewer TEXT,serial INTEGER,verdict TEXT,note TEXT,checked TEXT,ts INTEGER,
+ PRIMARY KEY(project,rev,reviewer), FOREIGN KEY(project,rev) REFERENCES versions(project,rev) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS presentations(project TEXT PRIMARY KEY,rev INTEGER,speaker TEXT,path TEXT,line INTEGER,
+ FOREIGN KEY(project,rev) REFERENCES versions(project,rev) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,project TEXT REFERENCES projects ON DELETE CASCADE,ts INTEGER,author TEXT,note TEXT);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,project TEXT REFERENCES projects ON DELETE CASCADE,rev INTEGER,author TEXT,kind TEXT,provider TEXT,path TEXT,prompt TEXT,status TEXT,answer TEXT DEFAULT '',created INTEGER,updated INTEGER,lease TEXT,model TEXT);
 CREATE TABLE IF NOT EXISTS job_metrics(id TEXT PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,value TEXT NOT NULL);

@@ -18,6 +18,7 @@ from pathlib import Path
 import store as s
 import assist
 import privacy
+import operations
 import files
 
 
@@ -174,6 +175,11 @@ def take(providers):
 
     with s.db(True) as c:
         assist.expire(c)
+        if c.execute("SELECT 1 FROM drain").fetchone():
+            return
+        compatible = providers.get("privacy_policy") == privacy.policy_id()
+        if not compatible:
+            providers = {k: v for k, v in providers.items() if k not in assist.CLOUD}
         c.execute(
             "INSERT OR REPLACE INTO worker VALUES(1,?,?)",
             (s.now(), json.dumps(providers)),
@@ -205,6 +211,8 @@ def take(providers):
             return reject("Тип задания изменился")
         config = s.policy(c, p["id"])
         if provider != "shell":
+            if not compatible:
+                return reject("Версии правил приватности сервера и исполнителя различаются.")
             # Recheck at handoff, before loading the project or sharing any file.
             if assist.restricted(job["path"], config):
                 return reject("Для этого файла доступен только локальный анализ.")
@@ -244,7 +252,8 @@ def take(providers):
             if subset is not None and any(path not in data for path in subset):
                 return reject("Состав файлов изменился")
             payload = dict(files=data if subset is None else {k:data[k] for k in subset},
-                           command=scripts.get(job["prompt"],job["prompt"]), stdin=prepared.get("stdin", ""))
+                           command=scripts.get(job["prompt"],job["prompt"]),stdin=prepared.get("stdin",""))
+            if prepared.get("tz"):payload["tz"]=prepared["tz"]
         else:
             digest = approval["digest"]
             if digest.startswith("bundle:"):
@@ -287,6 +296,7 @@ def take(providers):
         if provider != "shell":
             if digest.startswith("bundle:"):
                 dispatch["source_paths"] = paths
+            dispatch["privacy_policy"] = privacy.policy_id()
             dispatch["mask_contacts"] = bool(mask)
             dispatch["delivery_digest"] = privacy.dispatch_digest(dispatch)
         return dispatch
@@ -346,7 +356,7 @@ def cli():
     group.add_argument("--subject")
     group.add_argument("--reset", action="store_true")
     add.add_argument("--stdin", action="store_true")
-    for cmd in ("backup", "take", "finish", "auto-backup", "offline"):
+    for cmd in ("backup", "take", "finish", "auto-backup", "offline", "drain", "resume", "capacity"):
         cmds.add_parser(cmd)
     recovery = cmds.add_parser("restore")
     recovery.add_argument("snapshot")
@@ -359,6 +369,11 @@ def cli():
         print(json.dumps((take if a.op == "take" else finish)(json.load(sys.stdin))))
         return
     s.setup()
+    if a.op in ("drain", "resume", "capacity"):
+        if a.op != "capacity":
+            operations.pause(a.op == "drain")
+        print(json.dumps(operations.report(),ensure_ascii=False,indent=2))
+        return
     if a.op == "user":
         raw = None
         if not a.subject:
