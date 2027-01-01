@@ -11,15 +11,21 @@ import secrets
 import re
 import zlib
 import json
+import logging
+from collections import deque
 
 HOME = Path(os.getenv("WORKSPACE_HOME", Path(__file__).parent / "var")).absolute()
 SECURE = os.getenv("WORKSPACE_HTTPS", "0") == "1"
 COOKIE = "__Host-maw" if SECURE else "maw_local"
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS gateway_hold(profile TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS drain(id INTEGER PRIMARY KEY CHECK(id=1));
 CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,salt TEXT,secret TEXT);
 CREATE TABLE IF NOT EXISTS links(name TEXT PRIMARY KEY REFERENCES users,issuer TEXT,subject TEXT,UNIQUE(issuer,subject));
 CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,name TEXT REFERENCES users,expires INTEGER);
+CREATE TABLE IF NOT EXISTS portal_sessions(
+ hash TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,issuer TEXT,subject TEXT,sid TEXT);
+CREATE TABLE IF NOT EXISTS logout_events(jti TEXT PRIMARY KEY,ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS oidc(state TEXT PRIMARY KEY,browser TEXT,nonce TEXT,verifier TEXT,expires INTEGER);
 CREATE TABLE IF NOT EXISTS attempts(addr TEXT PRIMARY KEY,hits INTEGER,expires INTEGER);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT,owner TEXT REFERENCES users,rev INTEGER,source TEXT,updated INTEGER,tools TEXT);
@@ -98,23 +104,83 @@ def error(message, code=400):
     raise HTTPException(code, message)
 
 
+storage_fault=None
+
+
+def read_only():
+    return storage_fault==HOME
+
+
+BUSY_SECONDS = 8
+timings = deque(maxlen=128)
+
+
+def busy(exc):
+    return getattr(exc,"sqlite_errorcode",0) & 255 in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)
+
+
 @contextmanager
-def db(write=False):
-    c = sqlite3.connect(HOME / "workspace.db", timeout=8)
+def db(write=False, *, operation=None):
+    kind=operation if operation in {"export","history","backup","queue"} else "write" if write else "read"
+    start=time.monotonic()
+    global storage_fault
+    readonly=read_only()
+    if write and readonly:
+        raise sqlite3.OperationalError("Том открыт только для чтения")
+    path=HOME/"workspace.db"
+    c=sqlite3.connect(path.as_uri()+"?mode=ro" if readonly else path, uri=readonly, timeout=BUSY_SECONDS)
+    locked=None
     try:
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
+        if readonly and c.execute("PRAGMA quick_check").fetchone()[0]!="ok":
+            raise sqlite3.DatabaseError("Нужна проверка хранилища")
         c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        locked=time.monotonic()
         yield c
         c.commit()
+    except sqlite3.OperationalError as exc:
+        if write and (getattr(exc,"sqlite_errorcode",0)&255) in (sqlite3.SQLITE_READONLY,sqlite3.SQLITE_FULL,sqlite3.SQLITE_IOERR):
+            storage_fault=HOME
+            logging.error("Запись на том отключена до проверки и перезапуска, код %s",exc.sqlite_errorcode)
+        raise
     finally:
         c.close()
+        finish=time.monotonic()
+        wait=1000*((locked or finish)-start)
+        duration=1000*(finish-(locked or finish))
+        timings.append(dict(operation=kind,lock_ms=round(wait,2),transaction_ms=round(duration,2)))
+        if max(wait,duration)>1000:
+            logging.warning("SQLite %s, lock %.0f ms, transaction %.0f ms",kind,wait,duration)
+
+
+def require_volume():
+    if os.getenv("WORKSPACE_EXPECT_VOLUME","0")=="1" and (
+        HOME.is_symlink() or not (HOME/"workspace.db").is_file() or (HOME/"workspace.db").is_symlink()
+    ):
+        raise RuntimeError("Ожидаемый том рабочей области не подключён")
+
+
+def sql_features():
+    if sqlite3.sqlite_version_info < (3,35,0):
+        raise RuntimeError("Для RETURNING нужна SQLite 3.35+")
+    with sqlite3.connect(":memory:") as c:
+        try:
+            c.execute("CREATE TABLE test(id INTEGER)")
+            c.execute("INSERT INTO test VALUES (1) RETURNING id").fetchone()
+            c.execute("SELECT json_extract('{}', '$'), unixepoch()")
+        except sqlite3.Error:
+            raise RuntimeError("Проверьте поддержку RETURNING, JSON и unixepoch в SQLite") from None
+    c.close()
 
 
 def setup():
+    import retention
+    require_volume()
+    sql_features()
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     with db() as c:
-        c.executescript(SCHEMA)
+        c.executescript(SCHEMA + retention.SCHEMA)
         c.execute("PRAGMA journal_mode=WAL")
 
 

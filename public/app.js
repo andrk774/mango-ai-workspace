@@ -395,6 +395,10 @@ async function reload(id = project?.id, next = path) {
   const state = await api("/api/me");
   if(epoch===tick)interfaceState(state.uiVersion===2);
   state.service=await api("/api/availability");
+  if(state.service.readOnly) {
+    interfaceState(false);
+    notice("Только чтение. Проверьте подключение тома и свободное место.");
+  }
   if (epoch !== tick) return;
   if (project && (me.user !== state.user || !state.projects.some((p) => p.id === project.id))) {
     clearProjectView();
@@ -1139,7 +1143,11 @@ function updateBulletin(item) {
 }
 setInterval(async()=>{
   if(!me || document.hidden)return;
-  try{updateBulletin((await api("/api/availability")).bulletin)}catch{}
+  try{
+    const service=await api("/api/availability");
+    if(service.readOnly) interfaceState(false);
+    updateBulletin(service.readOnly ? {text:"Только чтение. Проверьте том.",until:Math.ceil(Date.now()/1000)+40} : service.bulletin);
+  }catch{}
 },30000);
 
 

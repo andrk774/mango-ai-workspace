@@ -20,6 +20,7 @@ import assist
 import privacy
 import operations
 import files
+import retention
 
 
 @contextlib.contextmanager
@@ -111,7 +112,9 @@ def inspect_snapshot(conn):
         except (TypeError,ValueError,zlib.error,RecursionError):
             raise ValueError(f"Повреждён проект {pid}, версия {rev}") from None
         count+=1
-    return dict(schema=schema,versions=count,projects=conn.execute("SELECT count(*) FROM projects").fetchone()[0],
+    last = len(retention.ledger(conn))
+    expired = conn.execute("SELECT count(*) FROM expiry WHERE until<=?", (s.now(),)).fetchone()[0] if "expiry" in tables else 0
+    return dict(deletion_seq=last,expired=expired,schema=schema,versions=count,projects=conn.execute("SELECT count(*) FROM projects").fetchone()[0],
                 draining="drain" in tables and bool(conn.execute("SELECT 1 FROM drain").fetchone()),
                 verify_ms=round(1000*(time.monotonic()-start),2))
 
@@ -133,7 +136,15 @@ def recover_project(src,pid,owner):
         if not row:
             raise ValueError("Проект не найден")
         tree=s.read(backup_db,pid,row[1])
+        journal=retention.ledger(backup_db)
+        if backup_db.execute("SELECT 1 FROM sqlite_schema WHERE name='expiry'").fetchone() and backup_db.execute(
+            "SELECT 1 FROM expiry WHERE project=? AND until<=?", (pid,s.now())).fetchone():
+            raise ValueError("Срок проекта истёк")
     with s.db(True) as c:
+        live=retention.ledger(c)
+        if live[:len(journal)]!=journal or any(pid==p for _,p,_ in live) or c.execute(
+                "SELECT 1 FROM expiry WHERE project=? AND until<=?", (pid,s.now())).fetchone():
+            raise ValueError("Проект удалён, истёк или журнал не сверен")
         if not c.execute("SELECT 1 FROM users WHERE name=?",(owner,)).fetchone():
             raise ValueError("Неизвестный владелец")
         return s.create(c,owner,("Копия · "+row[0])[:64],tree,"recovery")
@@ -211,6 +222,7 @@ def write_backup(tmp):
     ):
         src.backup(dst)
         dst.execute("PRAGMA journal_mode=DELETE")
+        dst.execute("PRAGMA foreign_keys=ON")
         for name in ["sessions", "oidc", "worker", "attempts"]:
             dst.execute("DELETE FROM " + name)
         dst.execute(
@@ -226,7 +238,7 @@ def write_backup(tmp):
             raise ValueError("Ошибка проверки базы")
 
 
-def restore(src):
+def restore(src, journal=None):
     """Import only a trusted, verified snapshot into a fresh stopped instance."""
     source = Path(src).resolve(strict=True)
     s.HOME.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -253,6 +265,10 @@ def restore(src):
             prepared=time.monotonic()
             target.execute("PRAGMA trusted_schema=OFF")
             target.execute("PRAGMA journal_mode=DELETE")
+            target.execute("PRAGMA foreign_keys=ON")
+            target.executescript(retention.SCHEMA)
+            removed=retention.apply(target,retention.current(source, journal))
+            verified=inspect_snapshot(target)
             target.execute("SELECT id,rev FROM projects LIMIT 1")
             for name in ["sessions", "oidc", "worker", "attempts"]:
                 target.execute("DELETE FROM " + name)
@@ -261,7 +277,7 @@ def restore(src):
             )
             target.commit()
         os.link(tmp, db)
-        return dict(**verified,copy_ms=round(1000*(copied-started),2),prepare_ms=round(1000*(time.monotonic()-prepared),2))
+        return dict(**verified,removed=removed,copy_ms=round(1000*(copied-started),2),prepare_ms=round(1000*(time.monotonic()-prepared),2))
 
 
 def maintenance():
@@ -475,6 +491,9 @@ def cli():
     add.add_argument("--stdin", action="store_true")
     for cmd in ("backup", "take", "finish", "auto-backup", "offline", "drain", "resume", "capacity"):
         cmds.add_parser(cmd)
+    gateway=cmds.add_parser("gateway")
+    gateway.add_argument("profile",choices=sorted(assist.CLOUD))
+    gateway.add_argument("state",choices=["drain","resume"])
     cmds.add_parser("backup-plan")
     cmds.add_parser("verify").add_argument("snapshot")
     project=cmds.add_parser("recover-project")
@@ -496,9 +515,35 @@ def cli():
     message.add_argument("--until",type=int,required=True)
     recovery = cmds.add_parser("restore")
     recovery.add_argument("snapshot")
+    recovery.add_argument("--journal", type=Path)
+    cmds.add_parser("export-deletions").add_argument("target",type=Path)
+    report=cmds.add_parser("retention")
+    report.add_argument("--downloads",type=int,required=True)
+    plan=cmds.add_parser("expire")
+    plan.add_argument("--logs",type=int,required=True)
+    plan.add_argument("--jobs",type=int,required=True)
+    plan.add_argument("--apply",action="store_true")
+    expiry=cmds.add_parser("lifetime")
+    expiry.add_argument("project")
+    expiry.add_argument("until",type=int)
     a = parser.parse_args()
+    if a.op == "export-deletions":
+        retention.export(a.target)
+        return
+    if a.op == "retention":
+        print(json.dumps(retention.coverage(int(os.getenv("BACKUP_HOURS","24")),a.downloads),ensure_ascii=False))
+        return
+    if a.op == "expire":
+        with s.db(a.apply) as c:
+            result=retention.policy(c,a.logs,a.jobs,a.apply)
+        print(json.dumps(result))
+        return
+    if a.op == "lifetime":
+        with s.db(True) as c:
+            c.execute("INSERT OR REPLACE INTO expiry VALUES(?,?)",(a.project,a.until))
+        return
     if a.op == "restore":
-        print(json.dumps(restore(a.snapshot)))
+        print(json.dumps(restore(a.snapshot,a.journal)))
         print("Копия восстановлена. Войдите заново.")
         return
     if a.op == "verify":
@@ -514,6 +559,9 @@ def cli():
         print(json.dumps((take if a.op == "take" else finish)(json.load(sys.stdin))))
         return
     s.setup()
+    if a.op=="gateway":
+        print(json.dumps(operations.hold_gateway(a.profile,a.state=="drain")))
+        return
     if a.op=="guidance":
         operations.recommendation(a.code,a.text,a.until)
         return

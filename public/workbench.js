@@ -312,6 +312,7 @@ function navigation() {
       (!project.rights.snapshot?btn("guardPanel","Защита данных")+btn("skillQueue","Очередь проверок")+(writable()?btn("handoffPanel","Согласование запросов"):""):"")+
       btn("studioPanel", "Лаборатория Studio") +
       btn("tutorPanel", "Учебная мастерская") +
+      btn("analysisPanel", "Мастерская анализа") +
       btn("copyRange","Выделение для VS Code")+
       btn("lineTools","Строки и клавиатура")+
       btn("readPanel", "Строка и лупа") +
@@ -1017,6 +1018,7 @@ async function workbench(action, id) {
     case "handoffPanel": return handoffPanel();
     case "studioPanel": return studioPanel();
     case "tutorPanel": return tutorPanel();
+    case "analysisPanel": return analysisPanel();
     case "copyRange": return copyRange();
     case "lineTools":return lineTools();
     case "advice":return advice(id);

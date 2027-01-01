@@ -62,7 +62,10 @@ umask 077
 folder=$(mktemp -d ./maw-copy.XXXXXXXX)
 saved=$(docker compose exec -T web python manage.py backup)
 docker compose cp "web:$saved" "$folder/workspace.sqlite"
-sha256sum "$folder/workspace.sqlite" > "$folder/checksum"
+dest=$(docker compose exec -T web mktemp -d)
+docker compose exec -T web python manage.py export-deletions "$dest/deletions.json"
+docker compose cp "web:$dest/deletions.json" "$folder/deletions.json"
+sha256sum "$folder/workspace.sqlite" "$folder/deletions.json" > "$folder/checksum"
 sha256sum -c "$folder/checksum"
 ```
 
@@ -70,19 +73,22 @@ sha256sum -c "$folder/checksum"
 
 ## Восстановление в отдельный том
 
-Проверьте контрольную сумму доверенной копии. Следующий пример использует новый том и переносит только байты снимка через стандартный ввод. Переменную `folder` задайте по месту сохранения. Восстановление отказывается заменять существующую базу. Выполняйте на Linux из каталога Workspace.
+Используйте доверенные снимок и **актуальный журнал удалений с той же установки**. Сохраняйте журнал отдельно после каждого удаления. Перед переносом прекратите изменения и заново выгрузите журнал с исходного тома. Пропуски и конфликты записей прервут восстановление. Если у вас остался только устаревший журнал, программа не сможет обнаружить все последующие удаления. Не открывайте такой том пользователям.
+
+Проверьте контрольные суммы обоих файлов по защищённым записям. Следующий пример передаёт их через стандартный ввод. Переменную `folder` задайте по месту сохранения. Восстановление отказывается заменять существующую базу и до запуска исключает удалённые и просроченные проекты. Выполняйте на Linux из каталога Workspace.
 
 ```sh
 target=$(docker volume create)
 printf 'Том восстановления %s\n' "$target"
+tar -C "$folder" -cf - workspace.sqlite deletions.json | \
 docker run --rm -i --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true --tmpfs /tmp \
   --mount "type=volume,src=$target,dst=/state" \
   mango-ai-workspace:0.1.0 python -c \
-  'import sys,shutil,manage
-with open("/tmp/snapshot","xb") as f:
-    shutil.copyfileobj(sys.stdin.buffer,f)
-manage.restore("/tmp/snapshot")' < "$folder/workspace.sqlite"
+  'import sys,tarfile,manage
+with tarfile.open(fileobj=sys.stdin.buffer,mode="r|") as archive:
+    archive.extractall("/tmp",filter="data")
+print(manage.restore("/tmp/workspace.sqlite","/tmp/deletions.json"))'
 ```
 
 После успешной проверки запустите веб-приложение с восстановленным томом на свободном порту для проверки.

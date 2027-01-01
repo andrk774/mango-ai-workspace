@@ -6,6 +6,7 @@ from pathlib import Path
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 import bridge
+from source_tools import python_parameters, contracts, scope_report, modules
 
 
 def foreign_keys(sql):
@@ -83,29 +84,6 @@ def precision(rows):
         ]
 
 
-def python_parameters(text, exclude=()):
-    result = []
-    for fn in ast.walk(ast.parse(text)):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        used = {
-            n.id
-            for node in fn.body
-            for n in ast.walk(node)
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
-        }
-        a = fn.args
-        for arg in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]:
-            if (
-                arg
-                and arg.arg not in used
-                and arg.arg not in exclude
-                and arg.arg not in ("self", "cls")
-            ):
-                result.append([fn.name, arg.arg, arg.lineno, arg.col_offset + 1])
-    return result
-
-
 def numeric(value, spec):
     if not re.fullmatch(r"[<>=^]?[+ -]?0?\d{0,3}(?:\.\d{1,2})?[fFeEgG%]?", spec):
         raise ValueError("Неверный формат")
@@ -113,29 +91,6 @@ def numeric(value, spec):
     if not math.isfinite(number):
         raise ValueError("Нужно конечное число")
     return "|" + format(number, spec) + "|"
-
-
-def contracts(spec, method, path, status="200", example=None):
-    for route, verbs in spec["paths"].items():
-        if len(route) > 512:
-            raise ValueError("Длинный маршрут")
-        if len(route.split("/")) != len(path.split("/")):
-            continue
-        if any(
-            not (p == v or (re.fullmatch(r"\{[\w-]+\}", p) and v))
-            for p, v in zip(route.split("/"), path.split("/"))
-        ):
-            continue
-        media = verbs[method.lower()]["responses"][str(status)]["content"][
-            "application/json"
-        ]
-        return {
-            "status": int(status),
-            "body": media["example"]
-            if not example
-            else media["examples"][example]["value"],
-        }
-    raise ValueError("Нет маршрута в контракте")
 
 
 def routes(text):
@@ -397,6 +352,8 @@ CHECKS = {
         foreign_keys,
         precision,
         python_parameters,
+        scope_report,
+        modules,
         numeric,
         contracts,
         routes,
@@ -432,5 +389,8 @@ if __name__ == "__main__":
         AttributeError,
         sqlite3.Error,
         RecursionError,
+        SyntaxError,
     ) as exc:
+        if isinstance(exc, ValueError) and str(exc).startswith("Допустимые методы — "):
+            raise SystemExit(str(exc)) from None
         raise SystemExit("Проверьте входные данные · " + type(exc).__name__) from None

@@ -456,7 +456,10 @@ function telemetry(data) {
       · задержка ${wait.toFixed(1)} мс
       <meter aria-label="Суммарная задержка в мс" max="${scale}" value="${wait}"></meter></div>`;
   });
-  return `<details><summary>Ресурсы и изменения · ${esc(t.tz)}</summary>Сразу после распаковки свободно ${(+t.diskFree / 1048576).toFixed(2)} МиБ. ${t.partial ? "Неполный обход." : ""}<pre>${esc(changes.join("\n") || "Изменений не найдено")}</pre>Память из 192 МиБ и суммарное время ограничения процессора${rows.join("") || " · нет данных"}</details>`;
+  const rates = (t.streams || []).map((s, i) =>
+    `<p>${i ? "stderr" : "stdout"} · ${+s.bytes} Б · пропущено ${+s.omitted} Б · вне UTF-8 ${(s.invalid_fraction * 100).toFixed(2)}% · пик ${+s.peak} Б/с · ${s.first_ms == null ? "нет вывода" : "первый байт за " + (+s.first_ms) + " мс"}</p>`
+  ).join("");
+  return `<details><summary>Ресурсы и изменения · ${esc(t.tz)}</summary>${rates}Сразу после распаковки свободно ${(+t.diskFree / 1048576).toFixed(2)} МиБ. ${t.partial ? "Неполный обход." : ""}<pre>${esc(changes.join("\n") || "Изменений не найдено")}</pre>Память из 192 МиБ и суммарное время ограничения процессора${rows.join("") || " · нет данных"}</details>`;
 }
 function shellSnapshot(keys) {
   const bytes = keys.reduce((n, k) => n + byteSize(project.files[k]), 0);

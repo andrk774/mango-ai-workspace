@@ -1187,3 +1187,8 @@ summary {
  body:has(#tPrintSheet) #app,dialog:has(#tPrintSheet) .bar,dialog:has(#tPrintSheet) form>*:not(#tPrintSheet) {display:none}
  body:has(#tPrintSheet),dialog:has(#tPrintSheet),dialog:has(#tPrintSheet) form, #tPrintSheet{display:block;max-height:none;overflow:visible;position:static;width:100%;max-width:none}
 }
+
+#labOut pre { overflow-wrap:anywhere; white-space:pre-wrap; max-height:25rem; overflow:auto }
+#labOut .lab-paper { background:#fff;color:#19364a }
+#labOut .lab-dark { background:#132338;color:#f2f6ff }
+#labOut label, #labOut select, #labOut button { min-width:0;max-width:100%;overflow-wrap:anywhere }

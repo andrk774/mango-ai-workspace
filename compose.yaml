@@ -14,6 +14,7 @@ services:
       - "127.0.0.1:${WORKSPACE_PORT:-18455}:8460"
     volumes: [workspace:/state]
     environment:
+      WORKSPACE_EXPECT_VOLUME: "${WORKSPACE_EXPECT_VOLUME:-0}"
       WORKSPACE_LABEL: "${WORKSPACE_LABEL:-Mango Workspace}"
       WORKSPACE_HTTPS: "${WORKSPACE_HTTPS:-0}"
       CLOUD_USERS: "${CLOUD_USERS:-}"

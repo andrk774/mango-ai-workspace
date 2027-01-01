@@ -112,15 +112,45 @@ disk=os.statvfs('/job')
 zone=job.get('tz','UTC0')
 if zone not in ('UTC0','MSK-3','EST5'):sys.exit(2)
 output = ['','']
+streams = [{},{}]
 def collect(pipe,i):
+ import codecs,time
+ start=globals().get("started",time.monotonic())
+ first_ms=None
+ peak=rate=second=invalid=0
+ decoder=codecs.getincrementaldecoder("utf8")("surrogateescape")
+ def errors(data,final=False):
+  text=decoder.decode(data,final)
+  return 0 if text.isascii() else sum(0xdc80<=ord(ch)<=0xdcff for ch in text)
  first,tail=b'',b''
  count=0
- while chunk:=pipe.read(8192):
+ read=getattr(pipe,"read1",pipe.read)
+ while chunk:=read(8192):
+  elapsed=time.monotonic()-start
+  if first_ms is None:first_ms=round(1000*elapsed,3)
+  if int(elapsed)!=second:second,rate=int(elapsed),0
+  rate+=len(chunk)
+  peak=max(peak,rate)
+  invalid+=errors(chunk)
   count+=len(chunk)
   take=12000-len(first)
   first+=chunk[:take]
   tail=(tail+chunk[take:])[-12000:]
- output[i]=((first+tail).decode('utf8','replace'),count>24000)
+ invalid+=errors(b"",True)
+ if count>24000:
+  # Don't assemble a new Unicode scalar across an omitted byte range.
+  head=codecs.getincrementaldecoder("utf8")("replace")
+  left=head.decode(first,False)
+  while tail and tail[0]&0xc0==0x80 and len(tail)>11997:tail=tail[1:]
+  omitted=count-len(first)+len(head.getstate()[0])-len(tail)
+  text=left+tail.decode("utf8","replace")
+ else:
+  left=text=(first+tail).decode("utf8","replace")
+  omitted=0
+ output[i]=(text,omitted>0)
+ if "streams" in globals():
+  streams[i]=dict(bytes=count,invalid=invalid,invalid_fraction=invalid/count if count else 0,
+    first_ms=first_ms,peak=peak,omitted=omitted,split=len(left),truncated=bool(omitted))
 with tempfile.TemporaryFile(dir='/job') as src:
  src.write(job.get('stdin','').encode())
  src.seek(0)
@@ -137,7 +167,7 @@ with tempfile.TemporaryFile(dir='/job') as src:
  sample()
  after,partial=snapshot()
  changed={k:'удалён' if k not in after else 'создан' if k not in before else 'изменён' for k in sorted(before.keys() | after.keys()) if before.get(k)!=after.get(k)}
- details=dict(limits=actual_limits(root),cpus=len(os.sched_getaffinity(0)),elapsed_ms=round(1000*(finished-started),3),prepare_ms=round(1000*(started-entered),3),tz=zone,series=series,diskFree=disk.f_bavail*disk.f_frsize,partial=partial,changed=changed)
+ details=dict(streams=streams,limits=actual_limits(root),cpus=len(os.sched_getaffinity(0)),elapsed_ms=round(1000*(finished-started),3),prepare_ms=round(1000*(started-entered),3),tz=zone,series=series,diskFree=disk.f_bavail*disk.f_frsize,partial=partial,changed=changed)
  print(json.dumps([code,output[0][0],output[1][0],any(x[1] for x in output),sys.version.split()[0],details]))
 """
 
@@ -243,10 +273,25 @@ def parse(key, output):
     return result
 
 
+def render_stream(text, info):
+    def progress(part):
+        return "\n".join(line.rstrip("\r").rsplit("\r",1)[-1]
+                         for line in part.replace("\r\n","\n").split("\n"))
+    if not info.get("omitted"):
+        return progress(text)
+    cut = info["split"]
+    return (progress(text[:cut]) + f"\n[… пропущено {info['omitted']} байт …]\n"
+            + progress(text[cut:]))
+
+
 def parse_output(key, output):
     if key == "shell":
         code, out, err, truncated, version,*stats = json.loads(output)
-        text = "\n".join(filter(None, (out, err, "Вывод сокращён, показаны начало и конец." if truncated else "", f"Код выхода: {code}")))
+        streams = stats[0].get("streams", []) if stats else []
+        if streams or not truncated:
+            out, err = [render_stream(value, info) for value, info in zip((out, err), streams or [{},{}])]
+        warning = "Есть байты вне UTF-8." if any(info["invalid"] for info in streams) else ""
+        text = "\n".join(filter(None, (out, err, "Вывод сокращён, показаны начало и конец." if truncated else "", warning, f"Код выхода: {code}")))
         return (text, None, None, 0, dict(stdout=out, stderr=err, truncated=truncated,
                 telemetry=stats[0] if stats else {},python=version, image=PYTHON, exit=code, memoryMiB=192, pids=12, cpus=0.5))
     if key == "codex":
@@ -388,6 +433,27 @@ def build(name, key, cfg):
     )
 
 
+def pipe_exchange(pipe, exited, grace=2):
+    """Bound both the buffered output and the lifetime of an inherited pipe."""
+    import selectors
+    data=bytearray()
+    deadline=None
+    with selectors.DefaultSelector() as monitor:
+        monitor.register(pipe,selectors.EVENT_READ)
+        while True:
+            if exited() and deadline is None:
+                deadline=time.monotonic()+grace
+            if deadline is not None and time.monotonic()>=deadline:
+                raise TimeoutError("Дочерний процесс не закрыл канал")
+            if not monitor.select(.05):
+                continue
+            part=os.read(pipe.fileno(),32768)
+            if not part:
+                return data
+            if len(data)<1048576:
+                data.extend(part)
+
+
 def execute(job, cfg):
     key = job["provider"]
     # No implicit default or fallback if the selected model changed after handoff.
@@ -409,19 +475,27 @@ def execute(job, cfg):
         raise ValueError("Шлюз недоступен")
     args = build(name, key, cfg)
     proc = subprocess.Popen(
-        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0
     )
     buf = bytearray()
 
     def exchange():
         try:
-            proc.stdin.write(raw)
+            rest=memoryview(raw)
+            while rest:
+                rest=rest[proc.stdin.write(rest):]
             proc.stdin.close()
         except BrokenPipeError:
             pass
-        while part := proc.stdout.read(32768):
-            if len(buf) < 1048576:
-                buf.extend(part)
+        try:
+            if os.name=="posix":
+                buf.extend(pipe_exchange(proc.stdout,lambda:proc.poll() is not None))
+            else:
+                while part:=proc.stdout.read(32768):
+                    if len(buf)<1048576:
+                        buf.extend(part)
+        except OSError:
+            buf.clear()
 
     thread = threading.Thread(target=exchange, daemon=True)
     thread.start()

@@ -8,6 +8,7 @@ import store as s
 
 @contextmanager
 def lease():
+    s.require_volume()
     s.HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = s.HOME / ".workspace.lock"
     if target.is_symlink():
@@ -39,7 +40,22 @@ def pause(enabled):
             c.execute("DELETE FROM drain")
 
 
+def page_stats(total, transferred, free, size):
+    return dict(pending=max(0,total-transferred),reclaimable=free*size)
+
+
+def database_stats():
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(s.HOME/"workspace.db", timeout=.1)) as c:
+        _,total,transferred=c.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        free=c.execute("PRAGMA freelist_count").fetchone()[0]
+        size=c.execute("PRAGMA page_size").fetchone()[0]
+        return page_stats(total,transferred,free,size)
+
+
 def report():
+    database=database_stats()
     with s.db() as c:
         held = bool(c.execute("SELECT 1 FROM drain").fetchone())
         jobs = dict(
@@ -68,6 +84,10 @@ def report():
             size = 0
         free = shutil.disk_usage(s.HOME).free
         return dict(
+            sessions=dict(c.execute("""SELECT CASE WHEN p.hash IS NULL THEN 'local' ELSE 'portal' END kind,count(*)
+                FROM sessions a LEFT JOIN portal_sessions p USING(hash) WHERE expires>? GROUP BY kind""",(s.now(),))),
+            database=database,
+            transactions=list(s.timings),
             draining=held,
             running=jobs.get("running", 0),
             queued=jobs.get("queued", 0),
@@ -265,12 +285,29 @@ def render_timeline(period):
     return "".join(page + ["</ol></html>"])
 
 
+def hold_gateway(profile, pause):
+    import assist
+    if profile not in assist.CLOUD:
+        raise ValueError("Неизвестный шлюз")
+    with s.db(True) as c:
+        if pause:
+            c.execute("INSERT OR IGNORE INTO gateway_hold VALUES(?)",(profile,))
+        else:
+            c.execute("DELETE FROM gateway_hold WHERE profile=?",(profile,))
+        active=c.execute("SELECT count(*) FROM jobs WHERE provider=? AND status='running'",(profile,)).fetchone()[0]
+        return dict(profile=profile,paused=pause,running=active,can_stop=pause and not active)
+
+
 def paused_providers(c):
     # A 60-second hold never automatically retries a request already dispatched.
     import assist
 
     result = []
+    held={name for name, in c.execute("SELECT profile FROM gateway_hold")}
     for key in sorted(assist.CLOUD):
+        if key in held:
+            result.append(key)
+            continue
         rows = c.execute(
             "SELECT status,answer,updated FROM jobs WHERE provider=? AND status IN ('failed','done','expired') ORDER BY updated DESC,rowid DESC LIMIT 3",
             (key,),
@@ -301,3 +338,53 @@ def help_for(code):
             "SELECT text FROM advice WHERE code=? AND until>?", (code, s.now())
         ).fetchone()
         return item[0] if item else None
+
+
+def duration(windows):
+    """Union of over-threshold periods, in the input time units."""
+    total=0
+    last=None
+    for start,end in sorted(windows):
+        if end<start:
+            raise ValueError("Проверьте границы интервалов")
+        total+=max(0,end-max(start,last if last is not None else start))
+        last=max(end,last if last is not None else end)
+    return total
+
+
+def exercise(stages, project_bytes, budget, p95_limit=2000):
+    """Each request must have a duration in ms or null if it did not complete."""
+    from statistics import median
+    import math
+
+    if not stages or min(project_bytes,budget,p95_limit)<=0:
+        raise ValueError("Нужны размеры проекта, память и предел задержки")
+    supported=0
+    results=[]
+    for stage in stages:
+        total=stage["users"]
+        if stage["bytes"]!=project_bytes or total<1:
+            raise ValueError("Нужна одинаковая непустая работа во всех заездах")
+        summary={}
+        valid=True
+        for operation,samples in stage["requests"].items():
+            if operation not in ("login","save","read","history","import","before","during","after","timer"):
+                raise ValueError("Неизвестный тип операции")
+            completed=sorted(x for x in samples if isinstance(x,(int,float)) and not isinstance(x,bool)
+                             and math.isfinite(x) and x>=0)
+            if not samples:
+                raise ValueError("Укажите null для оборванной операции")
+            p95=completed[math.ceil(.95*len(completed))-1] if completed else None
+            summary[operation]=dict(count=len(samples),success=len(completed)/len(samples),
+                                    median=median(completed) if completed else None,p95=p95)
+            valid=valid and len(completed)==len(samples) and p95<=p95_limit
+        # A pair of consecutive samples is needed to admit another stage.
+        recovery=stage.get("recovery",[])
+        idle=len(recovery)>=2 and all(m<=stage["base"] and not q for m,q in recovery[-2:])
+        headroom=budget-stage["memory"]
+        valid=bool(valid and summary and idle and headroom>0)
+        if valid:
+            supported=max(supported,total)
+        results.append(dict(summary,users=total,idle=idle,headroom=headroom,
+                            proceed=valid,over_ms=duration(stage.get("over",[]))))
+    return dict(supported=supported,stages=results)

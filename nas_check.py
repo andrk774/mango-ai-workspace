@@ -19,13 +19,16 @@ def docker(*args, raw=None):
 def catalogue(folder):
     # No importing executable code from the second repository.
     tree = ast.parse((folder / "catalog.py").read_text())
-    item = next(
+    matches = [
         v
         for d in ast.walk(tree)
         if isinstance(d, ast.Dict)
         for k, v in zip(d.keys, d.values)
         if isinstance(k, ast.Constant) and k.value == "workspace"
-    )
+    ]
+    if len(matches)!=1:
+        raise ValueError("В каталоге нужна ровно одна запись Workspace")
+    item=matches[0]
     values = {k.arg: ast.literal_eval(k.value) for k in item.keywords}
     host = (folder / "hostctl.py").read_text()
     pids = re.search(r'"--pids-limit",\s*"(\d+)"', host)
@@ -44,11 +47,17 @@ def inventory(opts, store):
     services = opts["services"]
     service = services["web"]
     port = service["ports"][0]
+    target=store["volume"]
+    volumes=[v for v in service["volumes"] if v["target"]==target]
+    if len(volumes)!=1:
+        raise ValueError("Не найдена единственная точка постоянного тома "+target)
+    if volumes[0].get("read_only") or volumes[0].get("type")=="tmpfs":
+        raise ValueError("Нужен постоянный том с правом записи")
     compose = dict(
         image=service["image"],
         port=int(port["published"]),
         inside=port["target"],
-        volume=service["volumes"][0]["target"],
+        volume=volumes[0]["target"],
         pids=service["pids_limit"],
         memory=int(service["mem_limit"]),
     )
@@ -63,6 +72,7 @@ def inventory(opts, store):
 
 PROBE = r"""
 import secrets,subprocess,sys,urllib.request as client,urllib.error,json,http.cookiejar,time,os
+assert os.getuid()==11055 and os.access("/state",os.W_OK), "Проверьте владельца /state и права пользователя 11055"
 key=secrets.token_urlsafe(30)
 subprocess.run([sys.executable,"manage.py","user","probe","--stdin"],text=True,input=key+"\n",check=True,stdout=subprocess.DEVNULL)
 app=subprocess.Popen([sys.executable,"-m","uvicorn","main:app","--host","127.0.0.1","--port","8460","--no-access-log"],stderr=subprocess.DEVNULL)
@@ -92,10 +102,29 @@ finally:
 """
 
 
-def smoke(image):
+def storage(free,quota,inodes,required,filesystem):
+    if min(free,quota,inodes,required)<0:
+        raise ValueError("Недопустимое значение объёма")
+    local=filesystem in {"ext4","xfs","btrfs","zfs"}
+    return dict(pool=free,quota=quota,available=min(free,quota),inodes=inodes,
+                ready=local and inodes>=required and min(free,quota)>0,
+                wal="проверить блокировки" if not local else "локальный том, проверьте блокировки перед работой")
+
+
+def shutdown(queued,running,mounted_by):
+    return dict(steps=["Остановить приём через drain","Завершить задания","Остановить исполнитель",
+                       "Снять и проверить копию","Остановить web","Сверить занятость пула"],
+                complete=not (queued or running or mounted_by))
+
+
+def smoke(image, idle_seconds=0):
     if not re.fullmatch(r"mango-ai-workspace:[0-9a-z._-]+", image):
         raise ValueError("Укажите локальный тег Mango AI Workspace")
-    return docker(
+    if type(idle_seconds) is not int or not 0 <= idle_seconds <= 86400:
+        raise ValueError("Время простоя должно быть в пределах суток")
+    import secrets,time
+    volume="maw-check-"+secrets.token_hex(12)
+    command=[
         "run",
         "--rm",
         "-i",
@@ -106,7 +135,7 @@ def smoke(image):
         "--security-opt=no-new-privileges:true",
         "--read-only",
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
-        "--tmpfs=/state:rw,noexec,nosuid,nodev,size=64m,uid=11055,gid=11055,mode=700",
+        "--mount",f"type=volume,src={volume},dst=/state",
         "-e",
         "OLLAMA_URL=http://localhost",
         "-e",
@@ -114,8 +143,49 @@ def smoke(image):
         "--entrypoint=python",
         image,
         "-",
-        raw=PROBE,
-    )
+    ]
+    # The local image must own /state as uid 11055. Never modify an existing volume.
+    if docker("volume","create",volume).strip()!=volume:
+        raise ValueError("Не удалось создать одноразовый том")
+    try:
+        results=[]
+        for phase,script in (("prepare",PROBE),("first",RESTART),("repeat",RESTART)):
+            if phase=="first" and idle_seconds:
+                # Allow natural idle time on this disposable mount. No disk control commands.
+                time.sleep(idle_seconds)
+            started=time.monotonic()
+            result=docker(*command,raw=script)
+            row=dict(phase=phase,ms=round(1000*(time.monotonic()-started)))
+            if phase=="prepare":
+                row["status"]=result.strip()
+            else:
+                row.update(json.loads(result))
+                row["idle_seconds"]=idle_seconds if phase=="first" else 0
+            results.append(row)
+        return results
+    finally:
+        docker("volume","rm",volume)
+
+
+RESTART=r"""
+import os,json,time
+def timed_read():
+    start=time.perf_counter_ns()
+    with open("/state/workspace.db","rb",buffering=0) as db:
+        assert db.read(4096).startswith(b"SQLite format 3\0")
+    return round((time.perf_counter_ns()-start)/1e6,4)
+first_ms=timed_read()
+next_ms=timed_read()
+import store as s
+os.environ["WORKSPACE_EXPECT_VOLUME"]="1"
+s.setup()
+with s.db() as c:
+    pid,rev=c.execute("SELECT id,rev FROM projects").fetchone()
+    assert rev==2
+    import files
+    assert s.read(c,pid,rev)=={**files.SAMPLE,"local-only/test.txt":"test"}
+print(json.dumps(dict(status="PASS restart",first_read_ms=first_ms,repeat_read_ms=next_ms)))
+"""
 
 
 if __name__ == "__main__":
@@ -124,6 +194,7 @@ if __name__ == "__main__":
     p.add_argument("--shell", action="store_true")
     p.add_argument("--ollama", action="store_true")
     p.add_argument("--smoke", metavar="LOCAL_IMAGE")
+    p.add_argument("--idle-seconds",type=int,default=0,help="Пауза перед первым чтением тестового тома")
     a = p.parse_args()
     cfg = json.loads(
         docker(
@@ -149,4 +220,4 @@ if __name__ == "__main__":
             missing.append(image)
     print(json.dumps(dict(images=images, missing=missing, differences=diff), indent=2))
     if a.smoke:
-        print(smoke(a.smoke))
+        print(smoke(a.smoke,a.idle_seconds))

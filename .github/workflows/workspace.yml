@@ -26,6 +26,7 @@ jobs:
           python tests/release_drill.py "$RUNNER_TEMP/previous"
       - run: node tests/desk.cjs
       - run: node tests/inspector.cjs
+      - run: node tests/analysis-lab.cjs
       - run: node tests/studio.cjs
       - run: node tests/router_log.cjs
       - run: node tests/tutor.cjs

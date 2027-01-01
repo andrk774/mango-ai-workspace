@@ -1,3 +1,39 @@
+{
+	log default {
+		format filter {
+			fields {
+				request>uri delete
+				request>headers delete
+				request>remote_ip delete
+				request>client_ip delete
+			}
+			wrap json
+		}
+	}
+}
 workspace.example.org {
-    reverse_proxy 127.0.0.1:18455
+	encode gzip
+	header {
+		Cache-Control "no-store"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+	request_body {
+		max_size 4194304
+	}
+	reverse_proxy 127.0.0.1:18455 {
+		lb_retries 0
+	}
+	handle_errors {
+		header {
+			Cache-Control "no-store"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+		}
+		@down expression {err.status_code} in [502, 503, 504]
+		header @down Retry-After 30
+		respond @down "Рабочая область временно недоступна. Повторите проверку через 30 секунд." 503
+		respond "Запрос отклонён." {err.status_code}
+	}
 }

@@ -5,18 +5,52 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import posixpath
 from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
 
-slots = threading.BoundedSemaphore(2)
+# Each subprocess has this address-space limit at the bottom of this module.
+CHILD_BYTES = 96 * 1024**2
+WEB_RESERVE = 32 * 1024**2
+slots = threading.Condition()
+running = 0
+
+
+def free_memory(root=Path("/sys/fs/cgroup")):
+    for maximum, used in (("memory.max", "memory.current"),
+                          ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes")):
+        try:
+            limit = (root / maximum).read_text().strip()
+            if limit != "max":
+                return max(0, int(limit) - int((root / used).read_text()))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def acquire(timeout=5):
+    global running
+    deadline = time.monotonic() + timeout
+    with slots:
+        while True:
+            free = free_memory()
+            # Reserve the full cost even if a newly forked process has not
+            # yet appeared in memory.current. Keep the prior two-worker cap.
+            if running < 2 and (free is None or free >= WEB_RESERVE + (running + 1) * CHILD_BYTES):
+                running += 1
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Анализатор занят. Проверьте память и повторите позже.")
+            slots.wait(min(.1, remaining))
 
 
 def analyze(operation, *args):
-    if not slots.acquire(timeout=1):
-        raise ValueError("Анализатор занят. Повторите позже.")
+    global running
+    acquire()
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-S", str(Path(__file__).resolve())],
@@ -28,7 +62,9 @@ def analyze(operation, *args):
     except (subprocess.SubprocessError, OSError, ValueError):
         raise ValueError("Превышен лимит анализа. Уменьшите объём данных.")
     finally:
-        slots.release()
+        with slots:
+            running -= 1
+            slots.notify_all()
     if "error" in data:
         raise ValueError(data["error"])
     return data["value"]
@@ -842,7 +878,7 @@ def requirements_report(files):
 
 if __name__ == "__main__":
     import resource
-    for kind, limit in [(resource.RLIMIT_AS, 96*1024**2), (resource.RLIMIT_CPU,3),
+    for kind, limit in [(resource.RLIMIT_AS, CHILD_BYTES), (resource.RLIMIT_CPU,3),
                         (resource.RLIMIT_CORE,0),(resource.RLIMIT_FSIZE,0)]:
         resource.setrlimit(kind, (limit,limit))
     op, args = json.load(sys.stdin)

@@ -60,6 +60,11 @@ app.mount("/static", StaticFiles(directory=BASE / "public"), name="assets")
 
 @app.middleware("http")
 async def guard(req, call_next):
+    if req.url.path=="/auth/logout" and req.method=="POST":
+        if (not req.headers.get("content-length","").isdigit() or int(req.headers["content-length"])>16384
+                or "transfer-encoding" in req.headers or req.headers.get("content-type","").split(";")[0]!="application/x-www-form-urlencoded"):
+            return JSONResponse({"detail":"Неверный запрос выхода"},400)
+        return await call_next(req)
     if req.method not in ("GET", "HEAD"):
         headers = req.headers
         try:
@@ -85,7 +90,7 @@ async def guard(req, call_next):
                             headers={"X-Mango-UI":"2","Cache-Control":"no-store"})
     started=time.monotonic()
     resp = await call_next(req)
-    if req.url.path.startswith("/api/") and (resp.status_code>=400 or req.method!="GET"):
+    if resp.headers.get("X-Mango-Busy") is None and req.url.path.startswith("/api/") and (resp.status_code>=400 or req.method!="GET"):
         route=getattr(req.scope.get("route"),"path","unknown")
         try:
             code=await run_in_threadpool(operations.incident,req.method+" "+route,resp.status_code,(time.monotonic()-started)*1000)
@@ -93,6 +98,12 @@ async def guard(req, call_next):
                 resp.headers["X-Mango-Incident"]=code
         except sqlite3.Error:
             logging.warning("Недоступен журнал диагностики")
+    return resp
+
+
+@app.middleware("http")
+async def security_headers(req, call_next):
+    resp=await call_next(req)
     if resp.status_code==503:
         resp.headers.setdefault("Retry-After","30")
     resp.headers["X-Mango-UI"]="2"
@@ -103,6 +114,17 @@ async def guard(req, call_next):
         "default-src 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; style-src 'self'; connect-src 'self'"
     )
     return resp
+
+
+@app.exception_handler(sqlite3.OperationalError)
+async def storage_problem(req, exc):
+    if s.read_only():
+        return JSONResponse({"detail":"Запись отключена. Проверьте том и свободное место."},503,
+                            headers={"X-Mango-Busy":"1"})
+    if s.busy(exc):
+        return JSONResponse({"detail":"База занята. Сохраните правку в редакторе и повторите запрос."},503,
+                            headers={"X-Mango-Busy":"1","Retry-After":"1"})
+    raise exc
 
 
 @app.exception_handler(ValueError)
@@ -188,7 +210,7 @@ def readiness(req:Request):
         _,online=assist.providers(c,name)
         message=c.execute("SELECT text,until FROM bulletin WHERE until>?",(s.now(),)).fetchone()
         tools=json.loads(c.execute("SELECT providers FROM worker WHERE id=1").fetchone()[0]).get("tools",{}) if online else {}
-        return dict(editor=True,local=True,terminal=online,verified=tools.get("verified"),
+        return dict(editor=not s.read_only(),readOnly=s.read_only(),local=True,terminal=online,verified=tools.get("verified"),
                     site=os.getenv("WORKSPACE_LABEL","Mango Workspace")[:64],
                     bulletin=dict(message) if message else None)
 
@@ -333,7 +355,7 @@ def project(req: Request, pid: str):
 
 @app.get(P + "/export")
 def export(req: Request, pid: str, rev:int | None=Query(None,gt=0,lt=2**31), paths:list[str] | None=Query(None)):
-    with s.db() as c:
+    with s.db(operation="export") as c:
         user=s.user(c,req)
         head=s.role(c,user,pid)["rev"]
         rev=rev or head
@@ -344,10 +366,19 @@ def export(req: Request, pid: str, rev:int | None=Query(None,gt=0,lt=2**31), pat
             if not set(paths)<=data.keys():
                 s.error("Нет выбранного файла",404)
             data={k:data[k] for k in paths}
+    archive=files.pack(data)
+    receipt=s.token()
+    with s.db(True) as c:
+        active=s.user(c,req)
+        s.role(c,active,pid)
+        if active!=user or not s.permissions(c,pid,user).get("archive",True):
+            s.error("Выгрузка архива отключена",403)
+        c.execute("INSERT INTO issued_exports VALUES(?,?,?,?)",(receipt,pid,rev,s.now()))
     return Response(
-        files.pack(data),
+        archive,
         media_type="application/zip",
         headers={
+            "X-Mango-Export": receipt,
             "Content-Disposition": f'attachment; filename="mango-{pid[:8]}-v{rev}.zip"'
         },
     )
