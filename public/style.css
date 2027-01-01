@@ -1157,3 +1157,33 @@ summary {
 .codeHint.drag{z-index:2;bottom:auto;width:max-content;max-width:100%;font-size:20px;line-height:1.2;white-space:pre;overflow:hidden;box-shadow:0 3px 10px #1115;border-radius:6px}
 .srOnly{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
 .ansi30{color:#8692a0}.ansi31{color:#ed6372}.ansi32{color:#2cb277}.ansi33{color:#c49335}.ansi34{color:#4c8fea}.ansi35{color:#d173ce}.ansi36{color:#18a4a7}.ansi37{color:#a5afc9}
+
+.readTable { overflow:auto; max-width:100%; max-height:23rem; min-width:0 }
+.readTable table{ border-spacing:0 }
+.readTable td,.readTable th { padding:.4em; white-space:pre; border:1px solid currentColor }
+.controlRecord td { position:sticky;top:0; background:Canvas; color:CanvasText }
+.markdown, #tableResult { min-width:0; overflow-wrap:anywhere }
+.markdown div:has(> ol),.markdown div:has(> div > ol) {padding-inline-start:1.5em}
+@media print {
+  body:has(.markdown) #app,body:has(.markdown) button {display:none}
+  body:has(.markdown),dialog:has(.markdown),dialog:has(.markdown) form,.markdown .readTable {position:static;overflow:visible;height:auto;max-height:none;max-width:none;width:100%}
+  .markdown :is(h1,h2,h3,h4,h5,h6){break-after:avoid}
+}
+@media(forced-colors:active){
+  [role=option][aria-selected=true]{outline:3px double ButtonText}
+  mark{outline:1px solid Highlight}
+}
+
+
+#updateApp {position:fixed;bottom:1rem;right:1rem;z-index:101;max-width:90vw;background:Canvas;color:CanvasText}
+
+#focusedRows {max-height:42vh;overflow:auto}
+#focusedRows li {white-space:pre-wrap;overflow-wrap:anywhere;padding-inline-start:1ch;text-indent:-1ch}
+#focusedRows li.mutedLine{opacity:.46}
+#focusedRows.useSans, #facePreview.useSans {font-family:system-ui,sans-serif}
+#switchList button:focus{outline:3px solid currentColor}
+#tPrintSheet{display:none}
+@media print {
+ body:has(#tPrintSheet) #app,dialog:has(#tPrintSheet) .bar,dialog:has(#tPrintSheet) form>*:not(#tPrintSheet) {display:none}
+ body:has(#tPrintSheet),dialog:has(#tPrintSheet),dialog:has(#tPrintSheet) form, #tPrintSheet{display:block;max-height:none;overflow:visible;position:static;width:100%;max-width:none}
+}

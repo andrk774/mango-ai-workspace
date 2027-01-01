@@ -207,3 +207,158 @@ async function skillQueue() {
   };
   input.oninput();
 }
+
+const briefTemplates = new Map();
+function compileBrief(d) {
+  let examples, glossary;
+  try {
+    examples = JSON.parse(d.examples);
+    glossary = JSON.parse(d.glossary);
+  } catch {
+    throw Error("Проверьте JSON примеров и словаря.");
+  }
+  if (!Array.isArray(examples) || !Array.isArray(glossary))
+    throw Error("Укажите массивы.");
+  const seen = new Map();
+  const canonical = (value) =>
+    JSON.stringify(value, (_, v) =>
+      v && typeof v === "object" && !Array.isArray(v)
+        ? Object.fromEntries(
+            Object.keys(v)
+              .sort()
+              .map((k) => [k, v[k]]),
+          )
+        : v,
+    );
+  for (const [i, example] of examples.entries()) {
+    if (
+      !example ||
+      !Object.hasOwn(example, "input") ||
+      !Object.hasOwn(example, "output")
+    )
+      throw Error("Пример " + (i + 1) + " · укажите input и output");
+    const a = canonical(example.input),
+      b = canonical(example.output);
+    if (seen.has(a) && seen.get(a) !== b)
+      throw Error("Противоречие для одного входа в примере " + (i + 1));
+    seen.set(a, b);
+  }
+  if (d.version && !/^\d{1,3}(?:\.\d{1,3}){0,2}$/.test(d.version))
+    throw Error("Проверьте минимальную версию языка.");
+  const wording = [
+    d.goal,
+    d.language + (d.version ? " от " + d.version : ""),
+    d.rules,
+    d.frozen ? "Не изменять функции " + d.frozen : "",
+    examples.length ? "Примеры\n" + d.examples : "",
+    ...glossary
+      .filter((v) => v?.include === true)
+      .map((v) => v.term + " — " + v.meaning),
+  ]
+    .filter(Boolean)
+    .join("\n");
+  if (wording.length > 4000) throw Error("Сократите задание до 4000 символов.");
+  return wording;
+}
+function taskBrief() {
+  const target = $("textarea[name=question]"),
+    key = JSON.stringify([me.user, project.id, path]);
+  const prior = briefTemplates.get(key) || {};
+  dialog(
+    "Условия задачи",
+    "<p>Примеры и словарь останутся только в текущем окне. Вопрос появится в редакторе для проверки перед отправкой.</p>" +
+      '<label>Требуемое поведение<textarea name="goal" required></textarea></label>' +
+      '<label>Ограничения<textarea name="rules"></textarea></label>' +
+      '<label>Язык<select name="language"><option>Python</option><option>JavaScript</option><option>TypeScript</option></select></label>' +
+      field("version", "Минимальная версия", "") +
+      field("frozen", "Неизменяемые функции", "") +
+      '<label>Открытые вопросы автора<textarea name="questions"></textarea></label>' +
+      '<label>Примеры · массив JSON с input и output<textarea name="examples">[]</textarea></label>' +
+      '<label>Словарь · поля term, meaning и include<textarea name="glossary">[]</textarea></label>' +
+      '<button type="button" id="briefSave">Сохранить условие до выхода, без примеров</button><pre id="briefPreview"></pre><div id="briefChanges" aria-live="polite"></div>',
+    "Перенести в черновик",
+    (d) => {
+      const text = compileBrief(d);
+      if (!target?.isConnected) throw Error("Редактор вопроса закрыт.");
+      target.value = text;
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+      modal.close();
+    },
+    true,
+  );
+  const form = $("#dialogForm"),
+    fields = form.elements;
+  for (const [name, value] of Object.entries(prior)) fields[name].value = value;
+  fields.language.onchange = () => {
+    fields.version.value = "";
+    form.oninput();
+  };
+  form.oninput = () => {
+    const data = Object.fromEntries(new FormData(form));
+    try {
+      $("#briefPreview").textContent = compileBrief(data);
+    } catch (e) {
+      $("#briefPreview").textContent = e.message;
+    }
+    const old = (prior.rules || "").split("\n"),
+      next = data.rules.split("\n");
+    const list=$("#briefChanges");
+    list.replaceChildren();
+    if(prior.rules!==undefined){
+      for(let i=0;i<Math.max(old.length,next.length);i++){
+        if(old[i]===next[i])continue;
+        const mark=document.createElement("mark");
+        mark.textContent="Строка "+(i+1)+" · "+(old[i]||"")+" → "+(next[i]||"");
+        list.append(mark,document.createElement("br"));
+      }
+    }
+  };
+  $("#briefSave").onclick = () => {
+    const d = Object.fromEntries(new FormData(form));
+    briefTemplates.set(
+      key,
+      Object.fromEntries(
+        ["goal", "rules", "language", "version", "questions", "frozen"].map(
+          (k) => [k, d[k]],
+        ),
+      ),
+    );
+    $("#briefSave").textContent = "Условие сохранено";
+  };
+  form.oninput();
+}
+
+function protectedChanges(before, after, names) {
+  const blocks = (source, name) => {
+    const result = [],
+      lines = source.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const match = lines[i].match(
+        /^(\s*)(?:async\s+)?(?:def|function)\s+([\w$]+)\s*\(/,
+      );
+      if (match?.[2] !== name) continue;
+      const start = i;
+      while (
+        i + 1 < lines.length &&
+        (!lines[i + 1].trim() ||
+          lines[i + 1].match(/^\s*/)[0].length > match[1].length)
+      )
+        i++;
+      result.push(
+        lines
+          .slice(start, i + 1)
+          .join("\n")
+          .trimEnd(),
+      );
+    }
+    return result;
+  };
+  return names
+    .split(",")
+    .map((s) => s.trim())
+    .filter(
+      (n) =>
+        n &&
+        JSON.stringify(blocks(before, n)) !== JSON.stringify(blocks(after, n)),
+    );
+}

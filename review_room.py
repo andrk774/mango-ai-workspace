@@ -443,7 +443,7 @@ def queue_routes(app,prefix):
             for p in c.execute("""SELECT p.* FROM projects p LEFT JOIN members m ON p.id=m.project AND m.name=?
                WHERE m.name IS NOT NULL OR p.owner=? ORDER BY updated DESC""",(user,user)):
                 pid=p["id"]
-                if s.permissions(c,pid,user).get("snapshot") or s.policy(c,pid).get("archived"):
+                if not s.member_active(c,pid,user) or s.permissions(c,pid,user).get("snapshot") or s.policy(c,pid).get("archived"):
                     continue
                 for row in c.execute("""SELECT v.rev,r.verdict,d.replacement FROM versions v
                     LEFT JOIN reviews r ON v.project=r.project AND v.rev=r.rev AND r.reviewer=?

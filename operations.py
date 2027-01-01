@@ -77,3 +77,227 @@ def report():
             free_bytes=free,
             wal_warning=size >= 64 * 1024**2 or size > free // 4,
         )
+
+
+def queue_view(c):
+    from statistics import median
+
+    summary = {}
+    jobs = []
+    for job in c.execute(
+        "SELECT id,provider,created,updated,status FROM jobs ORDER BY rowid"
+    ):
+        provider = job["provider"]
+        item = summary.setdefault(provider, dict(oldest_wait_s=0, active=0, history=[]))
+        stages = [
+            dict(r)
+            for r in c.execute(
+                "SELECT seq,stage,ts FROM transitions WHERE job=? ORDER BY seq",
+                (job["id"],),
+            )
+        ]
+        handed = next((s["ts"] for s in stages if s["stage"] == "running"), None)
+        state = job["status"]
+        if state == "done" and handed is not None:
+            item["history"].append(max(0, job["updated"] - handed))
+        delay = max(0, s.now() - job["updated"])
+        if state in ("queued", "running"):
+            item["active"] += 1
+            if state == "queued":
+                item["oldest_wait_s"] = max(
+                    item["oldest_wait_s"], s.now() - job["created"]
+                )
+        jobs.append(
+            dict(
+                id=job["id"],
+                provider=provider,
+                status=state,
+                stages=stages,
+                stopped_before_dispatch=state == "cancelled"
+                and handed is None
+                and bool(stages),
+                external_outcome_unknown=provider not in ("shell", "local")
+                and handed is not None
+                and state in ("failed", "expired", "cancelled"),
+                stalled=state in ("queued", "running")
+                and delay > ({"shell": 30, "local": 10}.get(provider, 120)),
+            )
+        )
+    for item in summary.values():
+        history = item.pop("history")
+        item.update(
+            samples=len(history),
+            forecast_s=median(history) * item["active"] if len(history) >= 5 else None,
+        )
+    return dict(providers=summary, jobs=jobs, paused=paused_providers(c))
+
+
+def incident(operation, status, delay):
+    """No query strings, user paths or request bodies. Use FastAPI route patterns only."""
+    import secrets
+
+    code = secrets.token_hex(6) if status >= 400 else None
+    with s.db(True) as c:
+        cursor = c.execute(
+            "INSERT INTO incidents(ts,code,version,operation,status,ms) VALUES(?,?,?,?,?,?)",
+            (s.now(), code, "0.1.0", operation, status, max(0, int(delay))),
+        )
+        c.execute("DELETE FROM incidents WHERE seq<=?", (cursor.lastrowid - 2000,))
+    return code
+
+
+def diagnostics(period=3600):
+    from collections import Counter
+
+    if not 1 <= period <= 30 * 86400:
+        raise ValueError("Интервал должен быть от 1 секунды до 30 дней")
+    with s.db() as c:
+        rows = [dict(e) for e in c.execute("SELECT * FROM incidents ORDER BY seq")]
+        queue = queue_view(c)
+    t = s.now()
+
+    def ratio(end):
+        items = [r for r in rows if end - period < r["ts"] <= end and r["status"] > 0]
+        return sum(r["status"] >= 400 for r in items) / len(items) if items else None
+
+    counts = Counter(
+        (r["version"], r["operation"], r["status"]) for r in rows if r["status"] >= 400
+    )
+    for a, b in zip(rows, rows[1:]):
+        if b["ts"] - a["ts"] > 60:
+            b["gap_s"] = b["ts"] - a["ts"]
+    first = rows[0] if rows else {}
+    truncated = bool(first.get("seq", 0) > 1 and first["ts"] >= t - 2 * period)
+    capacity = report()
+    for index, project in enumerate(capacity["projects"], 1):
+        del project["title"], project["id"]
+        project["number"] = index
+    return dict(
+        queue=queue,
+        events=rows,
+        capacity=capacity,
+        error_groups=[
+            dict(version=v, operation=o, status=e, count=n)
+            for (v, o, e), n in counts.items()
+        ],
+        available_from=first.get("ts"),
+        truncated=truncated,
+        error_ratio=None if truncated else [ratio(t - period), ratio(t)],
+    )
+
+
+def publish(text, until):
+    if len(text) > 250:
+        raise ValueError("Сообщение до 250 символов")
+    with s.db(True) as c:
+        c.execute("INSERT OR REPLACE INTO bulletin VALUES(1,?,?)", (text, until))
+
+
+def recommendation(code, text, until):
+    """Local operator attaches a time-limited note to a known incident."""
+    with s.db(True) as c:
+        if not c.execute("SELECT 1 FROM incidents WHERE code=?", (code,)).fetchone():
+            raise ValueError("Код события не найден")
+        if not text.strip() or len(text) > 240:
+            raise ValueError("Укажите рекомендацию до 240 символов")
+        c.execute("INSERT OR REPLACE INTO advice VALUES(?,?,?)", (code, text, until))
+
+
+def render_timeline(period):
+    from html import escape
+
+    result = diagnostics(period)
+    events = result["events"]
+    page = [
+        '<!doctype html><html lang="ru"><meta charset="utf-8"><title>Mango · события</title>',
+        "<h1>Локальная диагностика</h1><p>Время UTC в секундах. Точки показывают длительность запросов. Разрывы означают отсутствие наблюдений. Связь событий не установлена.</p>",
+    ]
+    if not events:
+        return "".join(page + ["<p>Данных нет.</p></html>"])
+    if result["truncated"]:
+        page.append(
+            "<p>Начало журнала отсутствует. Первая запись "
+            + str(events[0]["ts"])
+            + "</p>"
+        )
+    peak = max(1, max(r["ms"] for r in events))
+    last = events[-1]["ts"]
+    start = events[0]["ts"]
+    page.append('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 200">')
+    previous = None
+    for event in events:
+        x = 10 + 800 * (event["ts"] - start) / max(1, last - start)
+        y = 190 - 180 * event["ms"] / peak
+        if event["status"] == 0:
+            page.append(
+                f'<line x1="{x:.1f}" x2="{x:.1f}" y1="0" y2="195" stroke="orange"/>'
+            )
+            previous = None
+            continue
+        if previous and not event.get("gap_s"):
+            page.append(
+                f'<line x1="{previous[0]:.1f}" y1="{previous[1]:.1f}" x2="{x:.1f}" y2="{y:.1f}" stroke="teal"/>'
+            )
+        previous = (x, y)
+        page.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2" fill="teal"/>')
+    page.append("</svg><h2>События</h2><ol>")
+    for item in events:
+        if item.get("gap_s"):
+            page.append(f"<li>Пробел {item['gap_s']} с</li>")
+        page.append(
+            "<li>"
+            + escape(
+                " · ".join(
+                    map(
+                        str,
+                        [
+                            item["ts"],
+                            item["operation"],
+                            item["ms"],
+                            item["status"],
+                            item["code"] or "",
+                        ],
+                    )
+                )
+            )
+            + "</li>"
+        )
+    return "".join(page + ["</ol></html>"])
+
+
+def paused_providers(c):
+    # A 60-second hold never automatically retries a request already dispatched.
+    import assist
+
+    result = []
+    for key in sorted(assist.CLOUD):
+        rows = c.execute(
+            "SELECT status,answer,updated FROM jobs WHERE provider=? AND status IN ('failed','done','expired') ORDER BY updated DESC,rowid DESC LIMIT 3",
+            (key,),
+        ).fetchall()
+        if (
+            len(rows) == 3
+            and rows[0]["updated"] > s.now() - 60
+            and rows[-1]["updated"] > s.now() - 240
+            and rows[0]["status"] != "done"
+            and all(
+                (r["status"], r["answer"]) == (rows[0]["status"], rows[0]["answer"])
+                for r in rows
+            )
+            and (
+                rows[0]["status"] == "expired"
+                or rows[0]["answer"].startswith(
+                    ("Ошибка исполнителя", "Время ожидания")
+                )
+            )
+        ):
+            result.append(key)
+    return result
+
+
+def help_for(code):
+    with s.db() as c:
+        item = c.execute(
+            "SELECT text FROM advice WHERE code=? AND until>?", (code, s.now())
+        ).fetchone()
+        return item[0] if item else None

@@ -23,23 +23,49 @@ CLI = {
 }
 # Executed exclusively by a fixed Python image. No host or application directories mounted.
 
+def actual_limits(root):
+    values={}
+    for name in ("memory.max", "pids.max", "cpu.max"):
+        try:
+            values[name]=(root / name).read_text().strip()
+        except OSError:
+            values[name]="missing"
+    return values
+
+
 def limits(root):
-    """This function is also embedded verbatim in the isolated Python bootstrap."""
+    """Embedded in both the readiness probe and every actual sandbox."""
+    fields=actual_limits(root)
     try:
-        return (0 < int((root / "memory.max").read_text()) <= 192 * 1024**2
-                and 0 < int((root / "pids.max").read_text()) <= 12)
-    except (ValueError, OSError):
+        quota,period=map(int,fields["cpu.max"].split())
+        return (0 < int(fields["memory.max"]) <= 192 * 1024**2
+                and 0 < int(fields["pids.max"]) <= 12 and 0 < 2*quota <= period)
+    except ValueError:
         return False
 
 
-CHECK = "from pathlib import Path\n" + inspect.getsource(limits) + """
+CHECK = "from pathlib import Path\n" + inspect.getsource(actual_limits) + inspect.getsource(limits) + """
 if not limits(Path('/sys/fs/cgroup')):
  raise SystemExit(78)
 """
+PROBE = "from pathlib import Path\nimport json,sys,os\n" + inspect.getsource(actual_limits)+inspect.getsource(limits)+"""
+root=Path('/sys/fs/cgroup')
+fs=os.statvfs('/job')
+print(json.dumps(dict(python=sys.version.split()[0],actual=actual_limits(root),free=fs.f_bavail*fs.f_frsize)))
+if not limits(root):
+ raise SystemExit(78)
+"""
+
 BOOT = CHECK + r"""
-import json,sys,os,subprocess,tempfile,resource,threading
+import json,sys,os,subprocess,tempfile,resource,threading,time
+entered=time.monotonic()
 os.chdir('/job')
 job=json.load(sys.stdin)
+fs=os.statvfs('/job')
+need=sum(((len(v.encode())+fs.f_frsize-1)//fs.f_frsize)*fs.f_frsize for v in job['files'].values())+len(job.get('stdin','').encode())
+if need>fs.f_bavail*fs.f_frsize:
+ print(json.dumps([73,"","Недостаточно места для снимка",False,sys.version.split()[0],dict(missing=need-fs.f_bavail*fs.f_frsize)]))
+ sys.exit(0)
 for k,v in job['files'].items():
  p=Path(k)
  if not k or p.is_absolute() or '..' in p.parts or '\\' in k:sys.exit(2)
@@ -98,28 +124,61 @@ def collect(pipe,i):
 with tempfile.TemporaryFile(dir='/job') as src:
  src.write(job.get('stdin','').encode())
  src.seek(0)
+ started=time.monotonic()
  r=subprocess.Popen(['/bin/sh','-c',job['command']],stdin=src,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env={'TZ':zone,'HOME':'/job','TMPDIR':'/job','PATH':'/usr/local/bin:/usr/bin:/bin','LANG':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'})
  t=threading.Thread(target=collect,args=(r.stderr,1))
  t.start()
  collect(r.stdout,0)
  t.join()
  code=r.wait()
+ finished=time.monotonic()
  done.set()
  timer.join()
  sample()
  after,partial=snapshot()
  changed={k:'удалён' if k not in after else 'создан' if k not in before else 'изменён' for k in sorted(before.keys() | after.keys()) if before.get(k)!=after.get(k)}
- details=dict(tz=zone,series=series,diskFree=disk.f_bavail*disk.f_frsize,partial=partial,changed=changed)
+ details=dict(limits=actual_limits(root),cpus=len(os.sched_getaffinity(0)),elapsed_ms=round(1000*(finished-started),3),prepare_ms=round(1000*(started-entered),3),tz=zone,series=series,diskFree=disk.f_bavail*disk.f_frsize,partial=partial,changed=changed)
  print(json.dumps([code,output[0][0],output[1][0],any(x[1] for x in output),sys.version.split()[0],details]))
 """
 
 
 def preflight():
-    args = build("maw-probe-" + secrets.token_hex(12), "shell", {})
-    result = subprocess.run(args[:-1] + [CHECK+"import sys; print(sys.version.split()[0])"],stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
+    name = "maw-probe-" + secrets.token_hex(12)
+    args = build(name, "shell", {})
+    try:
+        result=subprocess.run(args[:-1]+[PROBE],stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
+    except subprocess.TimeoutExpired:
+        try:
+            subprocess.run(["docker","rm","-f",name],timeout=5,capture_output=True)
+        except (OSError,subprocess.SubprocessError):
+            pass
+        raise RuntimeError("Истекло время пробы контейнера. Терминал заблокирован.") from None
+    except OSError:
+        raise RuntimeError("Нет доступа к Docker CLI.") from None
+    if result.returncode==78:
+        raise RuntimeError("Терминал заблокирован. Нужен cgroup v2 с memory.max ≤ 192 МиБ, pids.max ≤ 12 и cpu.max ≤ 0,5 CPU. Измерено "+getattr(result,'stdout',b'').decode(errors='replace')[:350])
     if result.returncode:
-        raise RuntimeError("Терминал заблокирован. Проверьте cgroup v2, memory.max ≤ 192 МиБ и pids.max ≤ 12.")
-    return {"python":result.stdout.decode().strip(),"image":PYTHON}
+        detail=result.stderr.lower()
+        if b"no such image" in detail or b"unable to find image" in detail:
+            raise RuntimeError("Не установлен закреплённый образ Python.")
+        if b"cgroup" in detail or b"cpu quota" in detail:
+            raise RuntimeError("Docker не может применить контроллеры cgroup.")
+        raise RuntimeError("Проверьте связь с Docker и настройки runtime.")
+    report=json.loads(result.stdout)
+    report.update(image=PYTHON,verified=int(time.time()),
+                  requested={"memory.max":192*1024**2,"pids.max":12,"cpus":0.5})
+    return report
+
+
+def engine_id():
+    try:
+        identity=subprocess.run(["docker","info","--format","{{.ID}}"],timeout=5,capture_output=True,check=True,text=True).stdout.strip()
+        if identity:
+            return identity
+    except (OSError,subprocess.SubprocessError):
+        pass
+    raise RuntimeError("Потеряна связь с Docker. Требуется повторная проверка.")
+
 
 
 def isolated(key, network):
@@ -415,11 +474,25 @@ def run(container=None, once=False):
         if r.stdout.strip():
             return json.loads(r.stdout)
 
-    subprocess.run(
-        ["docker", "image", "inspect", PYTHON], check=True, stdout=subprocess.DEVNULL
-    )
-    tools=preflight()
+    engine=None
+    tools={}
     while True:
+        try:
+            current=engine_id()
+            if current!=engine or time.time()-tools["verified"]>=60:
+                tools=preflight()
+                engine=current
+        except RuntimeError as error:
+            engine=None
+            try:
+                invoke("offline")
+            except (OSError,subprocess.SubprocessError):
+                pass
+            if once:
+                raise
+            print(str(error),file=sys.stderr,flush=True)
+            time.sleep(5)
+            continue
         cfg = available()
         cfg["tools"]=tools
         cfg["runtime"]=os.getenv("WORKSPACE_RUNTIME","")
@@ -443,6 +516,7 @@ def run(container=None, once=False):
                     )
                 invoke("finish", report)
         except (OSError, ValueError, subprocess.SubprocessError):
+            engine=None
             if once:
                 raise
             print("Очередь временно недоступна", file=sys.stderr, flush=True)
@@ -455,5 +529,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--container")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--probe", action="store_true",help="Проверить ограничения без доступа к проектам")
     options = parser.parse_args()
-    run(options.container, options.once)
+    try:
+        if options.probe:
+            print(json.dumps(preflight(),ensure_ascii=False,indent=2))
+        else:
+            run(options.container, options.once)
+    except RuntimeError as exc:
+        sys.exit(str(exc))

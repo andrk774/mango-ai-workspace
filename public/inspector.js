@@ -559,24 +559,156 @@ function schemaDialog() {
   dialog(
     "Проверка данных",
     "<p>Пример отправляется вашему серверу Workspace в ограниченный анализатор. Текст схемы читается без выполнения SQL. Для внешних ключей используйте REFERENCES у столбца.</p>" +
-      "<p>В массивах before и after сохраните порядок строк. Для демонстрации индекса и каскада на фиксированном наборе SQLite в памяти включите benchmark. Время одного прогона зависит от нагрузки.</p>" +
+      '<p>Для before и after по умолчанию важен порядок. Для сопоставления по ключу добавьте "keys":["id","city"]. Другие параметры JSON — "tolerance":{"amount":0.01}, "width":{"code":4}, "split":{"place":["city","country"]} по запятой и "totals":["city","amount"]. Для демонстрации индекса и каскада на фиксированном наборе SQLite в памяти включите benchmark. Время одного прогона зависит от нагрузки.</p>' +
       '<textarea name="example" rows="10" maxlength="64000" required>' +
       esc(JSON.stringify(model, null, 2)) +
-      '</textarea><pre id="dbResult" aria-live="polite"></pre>',
+      '</textarea><button type="button" id="dbSample" hidden>Скачать номера строк и поля</button><pre id="dbResult" aria-live="polite"></pre>',
     "Сверить",
     async () => {
       const output = $("#dbResult"),
         input = $("#dialogForm").elements.example,
         text = input.value;
       output.textContent = "";
+      $("#dbSample").hidden = true;
       const response = await api(url("/validate-data"), {
         rev: project.rev,
         mode: "data",
         example: text,
       });
-      if (output.isConnected && input.value === text)
+      if (output.isConnected && input.value === text) {
         output.textContent = response.lines.join("\n");
+        const fields = response.lines.flatMap(line => {
+          const match = /^Строка (\d+) · ([^·\n]+) · /.exec(line);
+          return match ? [{row:Number(match[1]),field:match[2]}] : [];
+        });
+        const save = $("#dbSample");
+        save.hidden = !fields.length;
+        input.oninput = () => {save.hidden = true; output.textContent = "";};
+        save.onclick = () => {
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(new Blob([JSON.stringify(fields)],{type:"application/json"}));
+          link.download = "review-fields.json";
+          link.click();
+          setTimeout(()=>URL.revokeObjectURL(link.href), 30000);
+        };
+      }
     },
     true,
   );
+}
+
+function csvRows(text, separator) {
+  if (text.length>262144 || ![",",";","\t","|"].includes(separator)) throw Error("Проверьте размер таблицы и разделитель.");
+  const rows=[];
+  let row=[],field="",quoted=false,closed=false;
+  text=text.replace(/^\ufeff/,"").replace(/\r\n?/g,"\n");
+  const commit=()=>{row.push(field);field="";closed=false;if(row.length>300)throw Error("Не более 300 столбцов.");};
+  for(let i=0;i<text.length;i++) {
+    const c=text[i];
+    if(quoted) {
+      if(c!=='"')field+=c;
+      else if(text[i+1]==='"'){field+='"';i++;}
+      else {quoted=false;closed=true;}
+    } else if(c===separator)commit();
+    else if(c==="\n") {commit();rows.push(row);row=[];}
+    else if(c==='"' && !field && !closed)quoted=true;
+    else if(closed||c==='"')throw Error("Некорректные кавычки CSV.");
+    else field+=c;
+    if(rows.length>10000)throw Error("Не более 10 000 строк.");
+  }
+  if(quoted)throw Error("Не закрыта кавычка.");
+  if(row.length||field||closed){commit();rows.push(row);}
+  return rows;
+}
+function detectSeparator(text) {
+  const scores=[];
+  for(const key of [",",";","\t","|"]) {
+    try {
+      const sample=csvRows(text,key).slice(0,30);
+      if(sample.length>1&&sample[0].length>1)
+        scores.push({key,score:sample.filter(row=>row.length===sample[0].length).length/sample.length});
+    }catch{}
+  }
+  scores.sort((a,b)=>b.score-a.score);
+  if(!scores.length||scores[0].score===scores[1]?.score)throw Error("Выберите разделитель вручную.");
+  return scores[0];
+}
+function auditTable(grid,decimal,ranges,sequence) {
+  if(!grid.length)throw Error("Нужна непустая таблица.");
+  const [columns,...rows]=grid;
+  const valid=columns.every(c=>c.trim())&&new Set(columns).size===columns.length;
+  const warnings=[];
+  if(!valid)warnings.push("Назначьте разные непустые имена столбцам перед выгрузкой JSON.");
+  if(!ranges || typeof ranges!=="object" || Array.isArray(ranges))throw Error("Проверьте границы.");
+  const bounds=Object.entries(ranges);
+  for(const [k,v] of bounds)if(!columns.includes(k)||!Array.isArray(v)||v.length!==2||!v.every(Number.isFinite)||v[0]>v[1])
+    throw Error("Проверьте пределы для "+k);
+  const seen=new Set();
+  let empty=0,missing=0,rectangular=true;
+  const keys=new Map(columns.map((c,j)=>[c,j]));
+  if(sequence&&!keys.has(sequence))throw Error("Укажите существующий столбец.");
+  rows.forEach((row,i)=>{
+    const tag="Строка "+(i+2)+" · ";
+    if(row.length!==columns.length){
+      rectangular=false;
+      warnings.push(tag+(row.length<columns.length?"нет поля "+columns[row.length]:"лишнее поле "+(columns.length+1)));
+    }
+    for(const cell of row)if(!cell.trim())empty++;else if(/^(N\/?A|NULL)$/i.test(cell.trim()))missing++;
+    for(const [key,[min,max]] of bounds){
+      const s=row[keys.get(key)]?.trim();
+      if(!s)continue;
+      const value=decimal===","?s.includes(".")?NaN:Number(s.replace(",",".")):Number(s);
+      if(!Number.isFinite(value)||value<min||value>max)warnings.push(tag+"проверьте "+key);
+    }
+    if(sequence){
+      const value=row[keys.get(sequence)]?.trim();
+      if(!value || !Number.isSafeInteger(+value))warnings.push(tag+"проверьте номер");
+      else if(seen.has(+value))warnings.push(tag+"повтор "+value);
+      else seen.add(+value);
+    }
+  });
+  const order=[...seen].sort((a,b)=>a-b);
+  for(let i=1;i<order.length;i++)if(order[i]>order[i-1]+1)warnings.push("Пропуск от "+(order[i-1]+1)+" до "+(order[i]-1));
+  return {empty,missing,warnings,
+    sample:grid.map((r,i)=>r.map((v,j)=>i===0?"col"+(j+1):v?"x":"")),
+    objects:valid&&rectangular?rows.map(r=>Object.fromEntries(columns.map((k,j)=>[k,r[j]]))):null};
+}
+function localTable() {
+  dialog("Проверка CSV",
+    '<label>Текст с заголовками<textarea name="source" maxlength="262144" rows="5"></textarea></label>'+
+    '<label>Разделитель<select name="separator"><option value="">Определить</option><option>,</option><option>;</option><option>|</option><option value="tab">Табуляция</option></select></label>'+
+    '<label>Десятичный знак<select name="decimal"><option>.</option><option>,</option></select></label>'+
+    '<label>Пределы по столбцам в JSON<input name="ranges" value="{}" placeholder=\'{"t":[0,50]}\'></label>'+
+    '<label>Столбец номера записи<input name="sequence"></label><div id="tableResult" class="stack"></div>',
+    "Проверить",d=>{
+      const view=$("#tableResult");view.replaceChildren();
+      const guess=d.separator?{key:d.separator==="tab"?"\t":d.separator}:detectSeparator(d.source);
+      const grid=csvRows(d.source,guess.key);
+      const result=auditTable(grid,d.decimal,JSON.parse(d.ranges),d.sequence);
+      const summary=document.createElement("pre");
+      summary.textContent="Разделитель "+JSON.stringify(guess.key)+(guess.score?" · совпадение ширины "+Math.round(100*guess.score)+"%":"")+
+        "\nПустые поля "+result.empty+" · NA или NULL "+result.missing+"\n"+result.warnings.slice(0,500).join("\n");
+      view.append(summary);
+      for(const [title,data] of [["Скачать JSON",result.objects],["Скачать форму без значений",result.sample]]) {
+        const button=document.createElement("button");
+        button.type="button";button.disabled=!data;button.textContent=title;
+        button.onclick=()=>{
+          const a=document.createElement("a");
+          a.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:"application/json"}));
+          a.download=data===result.sample?"sample.json":"table.json";a.click();
+          setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+        };
+        view.append(button);
+      }
+      const table=document.createElement("table"),container=document.createElement("div");
+      container.className="readTable";
+      grid.forEach((r,i)=>{
+        const tr=table.insertRow();
+        for(const v of r)tr.insertCell().textContent=v;
+        if(i===1)tr.className="controlRecord";
+      });
+      container.append(table);view.append(container);
+    },true);
+  $("#dialogForm").elements.source.value=$("#code").value;
+  $("#dialogForm").oninput=()=>$("#tableResult").replaceChildren();
 }

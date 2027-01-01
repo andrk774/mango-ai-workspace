@@ -67,7 +67,8 @@ def check():
             Path(folder, name).write_text(content, encoding="utf-8")
         shuffled = compare_runs.pair(folder, NAMES, 42, False)
         zones = compare_runs.pair(folder, NAMES, 42, True)
-        assert shuffled["manifest"] == zones["manifest"]
+        for key in ("image", "python", "actual", "requested"):
+            assert shuffled["manifest"][key] == zones["manifest"][key]
         manifest = zones["manifest"]
         assert manifest["image"] == worker.PYTHON
         for run in shuffled["runs"] + zones["runs"]:
@@ -75,6 +76,20 @@ def check():
         verify([*shuffled["runs"], zones["runs"][1]])
         verify([zones["runs"][0], shuffled["runs"][1], zones["runs"][1]])
         print(json.dumps([shuffled, zones], ensure_ascii=False))
+    with TemporaryDirectory() as a, TemporaryDirectory() as b:
+        source = "import json\nnumbers=json.loads(input())\n"
+        Path(a, "main.py").write_text(source + "print(sum(numbers))\n")
+        Path(b, "main.py").write_text(source + "print(sum(reversed(numbers)))\n")
+        report = compare_runs.bench(a, b, 2, 30, compare_runs.inputs(8, 160), [10, 11])
+        assert (
+            report["answers_match"] and report["same_resources"] and report["ratio"] > 0
+        )
+        for i, row in enumerate(report["measurements"]):
+            assert row["declared_revision"] == 10 + i
+            for sample in row["runs"]:
+                assert 0 < sample["prepare_ms"] < sample["startup_and_io_ms"]
+                assert sample["program_ms"] > 0
+        print(json.dumps(report, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,9 @@ RUN --mount=type=bind,target=/src --mount=type=secret,id=build_ca \
     pip install --no-cache-dir --disable-pip-version-check -r /src/requirements.txt; \
     pip check; \
     useradd --uid 11055 --no-create-home mango; \
-    install -d -m 700 -o mango -g mango /state; \
+    install -d -m 700 -o mango -g mango /state
+RUN --mount=type=bind,target=/src \
+    set -eu; \
     cp -r /src/*.py /src/index.html /src/public /src/licenses /src/requirements.txt /app; \
     chmod -R a+rX /app
 USER mango

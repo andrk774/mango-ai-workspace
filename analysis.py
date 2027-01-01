@@ -205,6 +205,144 @@ def python_hints(tree, add):
                         iterators[target.id] = 0
 
 
+def css_inspect(text,add,templates=(),step=4):
+    """Review simple literal declarations. Never apply unknown CSS to the editor."""
+    # Preserve positions and line numbers even with escaped quotes.
+    chars=list(text)
+    i=0
+    while i<len(text):
+        comment=text.startswith("/*",i)
+        if not comment and text[i] not in ('"',"'"):
+            i+=1
+            continue
+        start=i
+        if comment:
+            end=text.find("*/",i+2)
+            i=len(text) if end<0 else end+2
+        else:
+            i+=1
+            while i<len(text):
+                if text[i]==text[start]:
+                    i+=1
+                    break
+                i+=2 if text[i]=="\\" else 1
+        for j in range(start,min(i,len(text))):
+            if chars[j]!="\n":
+                chars[j]=" "
+    source="".join(chars)
+    palette={}
+    fixed={}
+    widths=[]
+    reduced=bool(re.search(r"prefers-reduced-motion\s*:\s*reduce",source))
+    for i,line in enumerate(source.splitlines(),1):
+        for m in re.finditer(r"(--[\w-]+)\s*:\s*([^;{}]{1,160})",line):
+            palette[m[1]]=(m[2].strip(),i)
+        for m in re.finditer(r"#([0-9a-fA-F]{3,8})\b",line):
+            value=m[1].lower()
+            if len(value) in (3,4):
+                value="".join(x*2 for x in value)
+            if len(value) in (6,8):
+                fixed.setdefault(value,[]).append(i)
+        for m in re.finditer(r"\b(?:gap|padding|margin)(?:-[a-z]+)?\s*:\s*(\d{1,5})px\b",line):
+            if int(m[1])%step:
+                add(i,f"Проверьте размер {m[1]} px. Шаг {step} px.")
+        for m in re.finditer(r"(min|max)-width\s*:\s*(\d{1,6})px\b",line):
+            if "@media" in line:
+                widths.append((int(m[2]),m[1],i))
+        if re.search(r"\banimation(?:-name)?\s*:",line) and not reduced:
+            add(i,"Проверьте анимацию без prefers-reduced-motion")
+    for color,locs in fixed.items():
+        add(locs[0],f"Цвет #{color} · записей {len(locs)}")
+    widths.sort()
+    for (x,a,_),(y,b,line) in zip(widths,widths[1:]):
+        if (a,b)==("max","min") and y>x+1:
+            add(line,f"Проверьте интервал {x+1}–{y-1} px")
+    refs={k:re.findall(r"var\(\s*(--[\w-]+)",v) for k,(v,_) in palette.items()}
+    # Iterative depth-first traversal. Each edge is examined at most once.
+    done=set()
+    for key in palette:
+        if key in done:
+            continue
+        path=[]
+        visiting=set()
+        stack=[(key,False)]
+        while stack:
+            k,close=stack.pop()
+            if close:
+                visiting.remove(k)
+                path.pop()
+                done.add(k)
+            elif k in visiting:
+                add(palette[k][1],"Цикл CSS · "+" → ".join(path[path.index(k):]+[k]))
+            elif k not in done and k in palette:
+                visiting.add(k)
+                path.append(k)
+                stack.append((k,True))
+                if not refs[k] and len(path)>1:
+                    add(palette[path[0]][1]," → ".join(path+[palette[k][0]]))
+                stack.extend((v,False) for v in refs[k])
+
+
+
+    for key,(_,line) in palette.items():
+        value=key
+        seen=[]
+        while value in palette and value not in seen and len(seen)<24:
+            seen.append(value)
+            target=palette[value][0]
+            link=re.fullmatch(r"var\(\s*(--[\w-]+)\s*\)",target)
+            if not link:
+                if len(seen)>1:
+                    add(line,"Значение "+" → ".join(seen+[target]))
+                break
+            value=link[1]
+    # Distinguish literal class names from templated names. No claim about JS reachability.
+    known={name for raw in templates for item in re.findall(r"""\bclass\s*=\s*["']([^"']+)["']""",raw)
+           for name in item.split() if re.fullmatch(r"[\w-]+",name)}
+    dynamic=any(re.search(r"class(?:Name)?\s*=\s*[^>]*?[\{\$]",raw) for raw in templates)
+    winners={}
+    for item in re.finditer(r"([^{}]{1,240})\{([^{}]{1,2000})\}",source):
+        selector=item[1].strip()
+        where=source.count("\n",0,item.start())+1
+        if not re.fullmatch(r"[a-zA-Z0-9_.#-]+",selector):
+            continue
+        for cls in re.findall(r"\.([\w-]+)",selector):
+            if templates and cls not in known:
+                add(where,"."+cls+(" · динамические классы, проверьте вручную" if dynamic else " · не найден в шаблонах"))
+        weight=(selector.count("#"),selector.count("."),int(selector[:1] not in "#."))
+        for prop,val in re.findall(r"([\w-]+)\s*:\s*([^;}{]+)",item[2]):
+            if (selector,prop) in winners:
+                add(where,f"{selector} · {prop} · одинаковый вес {weight}, последнее правило идёт после строки {winners[selector,prop]}")
+            winners[selector,prop]=where
+            for key in re.findall(r"var\(\s*(--[\w-]+)",val):
+                if key in palette:
+                    add(where,f"{prop} → {key} · определение в строке {palette[key][1]}")
+    # Contrast for literal text over a translucent surface on an explicit backdrop.
+    def light(rgb):
+        return sum((v/12.92 if v<=0.04045 else ((v+0.055)/1.055)**2.4)*w
+                   for v,w in zip((x/255 for x in rgb),[0.2126,0.7152,0.0722]))
+    def rgb(code):
+        return [int(code[i:i+2],16) for i in (0,2,4)]
+    for m in re.finditer(r"\{([^{}]{1,2000})\}",source):
+        back=re.search(r"background(?:-color)?\s*:\s*rgba\(([^)]+)\)",m[1])
+        if not back:
+            continue
+        where=source.count("\n",0,m.start())+1
+        lower=re.search(r"--mango-backdrop\s*:\s*#([0-9a-fA-F]{6})\b",m[1])
+        front=re.search(r"(?:^|;)\s*color\s*:\s*#([0-9a-fA-F]{6})\b",m[1])
+        if lower and front:
+            try:
+                red,green,blue,alpha=map(float,back[1].split(","))
+                if 0<=alpha<=1 and all(0<=v<=255 for v in (red,green,blue)):
+                    mixed=[v*alpha+(1-alpha)*l for v,l in zip([red,green,blue],rgb(lower[1]))]
+                    levels=sorted([light(rgb(front[1])),light(mixed)])
+                    add(where,f"Контраст с --mango-backdrop · {(levels[1]+0.05)/(levels[0]+0.05):.2f}")
+                    continue
+            except ValueError:
+                pass
+        add(where,"Контраст полупрозрачного фона неопределён без нижнего слоя")
+
+
 def check(data, previous=None, hints=False):
     issues=[]
     graph={}
@@ -217,6 +355,8 @@ def check(data, previous=None, hints=False):
         try:
             if path.endswith(".json"):
                 format_json(text)
+            if path.endswith(".css"):
+                css_inspect(text,add,[body for name,body in data.items() if name.endswith((".html",".htm",".jinja"))])
             if path.endswith(".toml"):
                 tomllib.loads(text)
             if path.endswith(".md"):
@@ -414,6 +554,99 @@ def inspect_proposal(before,text,single,paths):
         return dict(syntax=f"Строка {exc.lineno} · {exc.msg}",text=text,removed=[],unknown=[])
 
 
+def reconcile(data, before, after, add, need):
+    """Use typed keys and bounded comparisons. Never guess a duplicate match."""
+    from decimal import Decimal, localcontext
+    def number(v):
+        return type(v) in (Decimal, int)
+    def valid(v):
+        if number(v):
+            n=Decimal(v)
+            need(n.is_finite() and abs(n.adjusted())<=250 and len(n.as_tuple().digits)<=250, "Число выходит за допустимые границы.")
+        else:
+            need(v is None or type(v) in (str,bool),"В строках допустимы только простые значения JSON.")
+        return v
+    for side in [before,after]:
+        for record in side:
+            for v in record.values():
+                valid(v)
+    keys=data.get("keys",[])
+    need(isinstance(keys,list) and len(keys)<=12 and all(isinstance(k,str) and k for k in keys),"Проверьте keys.")
+    tol=data.get("tolerance",{})
+    widths=data.get("width",{})
+    splits=data.get("split",{})
+    need(isinstance(tol,dict) and all(number(t) and valid(t)>=0 for t in tol.values()),"Проверьте tolerance.")
+    need(isinstance(widths,dict) and all(type(n) is int and 0<n<=500 for n in widths.values()),"Проверьте width.")
+    need(isinstance(splits,dict) and len(splits)<=8 and all(isinstance(v,list) and 2<=len(v)<=8 and all(isinstance(k,str) for k in v) for v in splits.values()),"Проверьте split.")
+    def index(side,label):
+        result={}
+        for i,row in enumerate(side,1):
+            if keys:
+                need(all(row.get(k) is not None for k in keys),f"{label} · Строка {i} · отсутствует ключ")
+                k=tuple((type(row[f]) is bool,row[f]) for f in keys)
+            else:
+                k=i
+            need(k not in result,f"{label} · Строка {i} · повтор ключа, уточните keys")
+            result[k]=(i,row)
+        return result
+    a,b=index(before,"До"),index(after,"После")
+    with localcontext() as ctx:
+        ctx.prec=800
+        for k,(i,left) in a.items():
+            if k not in b:
+                add(f"Строка {i} · отсутствует после переноса")
+                continue
+            _,right=b[k]
+            expected=left.copy()
+            for field,names in splits.items():
+                if field not in expected:
+                    continue
+                value=expected.pop(field)
+                chunks=value.split(",") if isinstance(value,str) else []
+                if len(chunks)!=len(names):
+                    add(f"Строка {i} · {field} · не удалось разделить")
+                    continue
+                for name,v in zip(names,chunks):
+                    need(name not in expected,"Пересечение полей split")
+                    expected[name]=v.strip()
+            for col in sorted(expected.keys()|right.keys()):
+                loc=f"Строка {i} · {col} · "
+                if col not in expected or col not in right:
+                    add(loc+"изменился набор полей")
+                    continue
+                x,y=expected[col],right[col]
+                if col in widths and (not isinstance(y,str) or len(y)<widths[col]):
+                    add(loc+"нарушена длина идентификатора")
+                if x=="" and y is None:
+                    add(loc+"пустая строка стала NULL")
+                elif number(x) and number(y):
+                    if abs(x-y)>tol.get(col,0):
+                        add(loc+f"расхождение числа {x} → {y}")
+                elif type(x)!=type(y):
+                    add(loc+"изменился тип значения")
+                elif x!=y:
+                    add(loc+"значение изменилось")
+        for k,(j,_) in b.items():
+            if k not in a:
+                add(f"Строка {j} · добавлена после переноса")
+        if "totals" in data:
+            spec=data["totals"]
+            need(isinstance(spec,list) and len(spec)==2 and all(isinstance(k,str) for k in spec),"Нужны totals из категории и суммы")
+            group,amount=spec
+            def sums(side):
+                result={}
+                for row in side:
+                    need(group in row and number(row.get(amount)),"Проверьте поля totals")
+                    k=(type(row[group]) is bool,row[group])
+                    result[k]=result.get(k,0)+row[amount]
+                return result
+            old,new=sums(before),sums(after)
+            for k in dict.fromkeys([*old,*new]):
+                if old.get(k)!=new.get(k):
+                    add(f"Изменился итог группы {group} · {k[1]}")
+
+
+
 def data_report(raw):
     """Strict data shapes only. Incoming SQL is never executed."""
     import sqlite3
@@ -425,13 +658,17 @@ def data_report(raw):
             raise ValueError(message)
 
     try:
-        data=json.loads(raw,parse_float=Decimal)
+        data=json.loads(raw,parse_float=Decimal,parse_constant=lambda _:need(False,"Нечисловое значение"))
     except ValueError:
         raise ValueError("Проверьте входной JSON.") from None
     need(isinstance(data,dict),"Нужен объект с примерами данных.")
     rows=[]
+    hidden=0
     def add(value):
-        if len(rows)<500:
+        nonlocal hidden
+        if len(rows)>=500:
+            hidden+=1
+        else:
             rows.append(value[:600])
     schema=data.get("schema","")
     need(isinstance(schema,str) and len(schema)<=20000,"Проверьте схему.")
@@ -460,19 +697,8 @@ def data_report(raw):
         values=[v[key] for v in before if v.get(key) is not None]
         need(all(type(v) in (Decimal,int,str) for v in values),"В ключах допустимы числа и строки.")
         add("Лишних строк для UNIQUE("+key+") без учёта NULL · "+str(len(values)-len(set(values))))
-    if after:
-        need(len(before)==len(after),"Разное число строк до и после. Сверка требует одинакового порядка.")
-        for i,(left,right) in enumerate(zip(before,after),1):
-            for col in left.keys()|right.keys():
-                loc=f"Строка {i} · {col} · "
-                if col not in left or col not in right:
-                    add(loc+"изменился набор полей")
-                    continue
-                a,b=left[col],right[col]
-                if a=="" and b is None:
-                    add(loc+"пустая строка стала NULL")
-                if type(a) in (Decimal,int) and type(b) in (Decimal,int) and a!=b:
-                    add(loc+f"расхождение числа {a} → {b}")
+    if "after" in data:
+        reconcile(data,before,after,add,need)
     for name in ("model","table"):
         need(isinstance(data.get(name,{}),dict),"Описание структуры должно быть объектом.")
     left,right=data.get("model",{}),data.get("table",{})
@@ -527,7 +753,7 @@ def data_report(raw):
             add("Каскадный пример · вместе с sample 1 удалены child "+", ".join(map(str,sorted({10,11,12}-left))))
         finally:
             conn.close()
-    if len(rows)==500:rows.append("Показаны первые 500 строк.")
+    if hidden: rows.append(f"Показаны первые 500 строк. Скрыто ещё {hidden}.")
     return rows or ["Расхождений в переданных данных не найдено."]
 
 
@@ -586,6 +812,14 @@ def requirements_report(files):
                         note(path,label+" · "+name)
             except (ValueError,AttributeError,TypeError):
                 note(path,"Проверьте pyproject.toml")
+    if "pyproject.toml" in files:
+        try:
+            aliases=tomllib.loads(files["pyproject.toml"]).get("tool",{}).get("mango",{}).get("imports",{})
+            for module,package in aliases.items():
+                if module.isidentifier() and isinstance(package,str) and normalize(package) in declared:
+                    declared.add(normalize(module))
+        except (AttributeError,ValueError):
+            note("pyproject.toml","Проверьте tool.mango.imports")
     local={normalize(posixpath.basename(p).removesuffix(".py")) for p in files}
     local.update(normalize(part) for path in files for part in path.split("/")[:-1])
     for path,body in files.items():

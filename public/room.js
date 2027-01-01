@@ -99,7 +99,11 @@ async function reviewRoom(target = project.rev, draft = null) {
   if(owner() && target===rev && !r.readOnly)for(const x of r.reviews.filter(x=>x.reviewer)){
     const replacement=r.delegates.find(v=>v.reviewer===x.reviewer)?.replacement;
     const select=document.createElement("select"),button=document.createElement("button");
-    for(const m of project.members.filter(m=>!m.rights.snapshot && m.name!==x.reviewer))select.add(new Option(m.name,m.name,false,replacement===m.name));
+    for(const m of project.members.filter(m=>!m.rights.snapshot && m.name!==x.reviewer)){
+      const item=new Option(m.name+(m.absent?" · вернётся "+new Date(1000*m.absent).toLocaleString():""),m.name,false,replacement===m.name);
+      item.disabled=!!m.absent || !!m.rights.until && m.rights.until*1000<=Date.now();
+      select.add(item);
+    }
     button.type="button";button.textContent="Назначить вместо "+x.reviewer;
     button.disabled=!select.options.length;
     button.onclick=async()=>{try{if(!valid())return;await api(url("/assign"),{rev,reviewer:x.reviewer,replacement:select.value});notice("Участнику назначена проверка")}catch(e){notice(e.message)}};

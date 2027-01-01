@@ -18,6 +18,7 @@ class Isolation(unittest.TestCase):
         # The very same check runs before the container reads its input.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / "cpu.max").write_text("50000 100000")
             for memory, procs, ok in [
                 ("max", "12", False), ("201326592", "max", False),
                 ("201326592", "13", False), ("201326593", "12", False),

@@ -1,6 +1,10 @@
-import unittest, threading, json, os
+import json
+import os
+import threading
+import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
+
 import model_lab as lab
 import worker
 
@@ -26,7 +30,7 @@ class Meter(unittest.TestCase):
 
     def test_worker(self):
         compile(worker.BOOT, "sandbox", "exec")
-        t = dict(series=[[0, 4096, 0], [150, 8192, 62000]], changed={"new": "создан"})
+        t = {"series": [[0, 4096, 0], [150, 8192, 62000]], "changed": {"new": "создан"}}
         self.assertEqual(
             worker.parse("shell", json.dumps([0, "ok", "", False, "3.12", t]))[4][
                 "telemetry"
@@ -37,7 +41,7 @@ class Meter(unittest.TestCase):
     def test_memory(self):
         import accelerator
 
-        m = accelerator.measured(lambda: {}, os.getpid(), None)
+        m = accelerator.measured(dict, os.getpid(), None)
         self.assertGreater(m["peak_rss_kib"], 0)
         self.assertFalse(m["observed"])
         with patch(
@@ -90,13 +94,13 @@ class Meter(unittest.TestCase):
     def test_pressure(self, *_):
         with patch(
             "model_lab.model_entry",
-            side_effect=[dict(expires_at="a"), dict(expires_at="b")],
+            side_effect=[{"expires_at": "a"}, {"expires_at": "b"}],
         ):
             self.assertEqual(lab.unload("test", 1024, True, 10), "отменено")
         with (
             patch(
                 "model_lab.model_entry",
-                side_effect=[dict(expires_at="a"), dict(expires_at="a"), None],
+                side_effect=[{"expires_at": "a"}, {"expires_at": "a"}, None],
             ),
             patch("model_lab.read", return_value={"done": True}),
         ):
@@ -106,7 +110,10 @@ class Meter(unittest.TestCase):
 class MeasurementTests(unittest.TestCase):
     @unittest.skipUnless(os.path.isdir("/proc/self/task"), "Linux procfs required")
     def test_real_child(self):
-        import accelerator, subprocess, sys
+        import subprocess
+        import sys
+
+        import accelerator
 
         with subprocess.Popen(
             [sys.executable, "-c", "import time;time.sleep(15)"]
@@ -117,10 +124,16 @@ class MeasurementTests(unittest.TestCase):
                 p.terminate()
 
     def test_chart(self):
-        from tempfile import TemporaryDirectory
         from pathlib import Path
+        from tempfile import TemporaryDirectory
 
-        row = dict(model="<test>", words=4, first_ms=5, total_ms=10, peak_rss_kib=1024)
+        row = {
+            "model": "<test>",
+            "words": 4,
+            "first_ms": 5,
+            "total_ms": 10,
+            "peak_rss_kib": 1024,
+        }
         data = [dict(row, cold=True), dict(row, cold=False)]
         html = lab.chart(data)
         self.assertEqual(html.count('class="cold"'), 1)
@@ -135,15 +148,18 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(report.read_text(), "protected")
 
     def test_invalid_pid_and_placement(self):
-        import accelerator
         from unittest.mock import Mock
 
-        job = Mock(return_value={})
+        import accelerator
+
+        job = Mock(return_value={"vram_bytes": 100 * 1024**2})
         with self.assertRaises(ValueError):
             accelerator.measured(job, -1, None)
-        with patch("accelerator.sample", return_value={"rss_kib": 0, "devices": {}}):
-            with self.assertRaises(ValueError):
-                accelerator.measured(job, 1, None)
+        with (
+            patch("accelerator.sample", return_value={"rss_kib": 0, "devices": {}}),
+            self.assertRaises(ValueError),
+        ):
+            accelerator.measured(job, 1, None)
         job.assert_not_called()
         for placement, expected in [
             ({"a": 100}, True),
@@ -151,9 +167,14 @@ class MeasurementTests(unittest.TestCase):
             ({"a": 0}, False),
             ({"a": 100, "b": 10}, False),
         ]:
-            with patch(
-                "accelerator.sample", return_value={"rss_kib": 50, "devices": placement}
-            ):
-                self.assertEqual(
-                    accelerator.measured(job, 1, "a")["observed"], expected
-                )
+            job.reset_mock()
+
+            def sample(pid, gpu, placement=placement):
+                return {"rss_kib": 50, "devices": placement if job.called else {}}
+
+            with patch("accelerator.sample", side_effect=sample):
+                measured = accelerator.measured(job, 1, "a")
+                job.assert_called_once_with()
+                self.assertEqual(measured["observed"], expected)
+                if "b" in placement:
+                    self.assertEqual(measured["placement"], "other_device")

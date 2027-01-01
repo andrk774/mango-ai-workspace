@@ -458,7 +458,150 @@ def human(result):
     )
 
 
+def package_info(data, targets=()):
+    """Read an in-memory text snapshot, never import modules or run builds."""
+    import ast
+
+    root = tomllib.loads(data.get("pyproject.toml", ""))
+    meta = root.get("project", {})
+    if not isinstance(meta, dict):
+        raise ValueError("Проверьте раздел project")
+    issues = []
+    modules = {}
+    public = {}
+    imports = set()
+    for path, body in data.items():
+        if not path.endswith(".py"):
+            continue
+        module = (
+            path.removeprefix("src/")[:-3].replace("/", ".").removesuffix(".__init__")
+        )
+        try:
+            tree = ast.parse(body)
+        except SyntaxError:
+            issues.append(path + " · ошибка синтаксиса")
+            continue
+        modules[module] = {
+            n.name
+            for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.update(x.name.split(".")[0] for x in node.names)
+            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                imports.add(node.module.split(".")[0])
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+            ):
+                if isinstance(node.value, (ast.List, ast.Tuple)) and all(
+                    isinstance(e, ast.Constant) and isinstance(e.value, str)
+                    for e in node.value.elts
+                ):
+                    public[module] = [e.value for e in node.value.elts]
+    for name in sorted(imports & sys.stdlib_module_names & modules.keys()):
+        issues.append(name + " · модуль проекта затеняет стандартный импорт")
+    for section in ("scripts", "gui-scripts"):
+        for key, entry in meta.get(section, {}).items():
+            module, _, name = entry.partition(":")
+            if name not in modules.get(module, set()):
+                issues.append(
+                    f"pyproject.toml · project.{section}.{key} · проверьте {entry}"
+                )
+    for field in ("license", "readme"):
+        value = meta.get(field)
+        if isinstance(value, dict):
+            value = value.get("file")
+        elif field == "license":
+            continue
+        if value and value not in data:
+            similar = next(
+                (path for path in data if path.casefold() == value.casefold()), ""
+            )
+            issues.append(f"{field} · нет {value} · {similar}")
+    groups = defaultdict(list)
+    for name, items in meta.get("optional-dependencies", {}).items():
+        for req in items:
+            match = re.match(NAME, req)
+            if match:
+                groups[normal(match[0])].append(name)
+    support = {v: matches(meta.get("requires-python"), numeric(v)) for v in targets}
+    return dict(
+        issues=issues,
+        support=support,
+        excluded_versions=[k for k, v in support.items() if v is False],
+        version="dynamic"
+        if "version" in meta.get("dynamic", [])
+        else meta.get("version"),
+        exports=public,
+        extra_groups={k: sorted(set(v)) for k, v in groups.items()},
+    )
+
+
+def wheel_info(path, expected):
+    import zipfile
+    import email.parser
+
+    check(
+        path.is_file()
+        and not path.is_symlink()
+        and path.stat().st_size <= 128 * 1024**2,
+        "Проверьте wheel",
+    )
+    with zipfile.ZipFile(path) as archive:
+        items = archive.infolist()
+        records = [e for e in items if e.filename.endswith(".dist-info/METADATA")]
+        check(
+            len(records) == 1 and records[0].file_size < MAX_BYTES,
+            "Нет однозначного METADATA",
+        )
+        with archive.open(records[0]) as src:
+            entry = email.parser.BytesHeaderParser().parsebytes(src.read(MAX_BYTES))
+        fields = path.stem.split("-")
+        check(len(fields) >= 5 and path.suffix == ".whl", "Некорректное имя wheel")
+        declared = [entry.get("Name"), entry.get("Version")]
+        return {
+            "archive": fields[:2],
+            "metadata": declared,
+            "match": bool(declared[0])
+            and normal(fields[0]) == normal(declared[0])
+            and fields[1] == declared[1],
+            "missing": sorted(set(expected) - set(archive.namelist())),
+        }
+
+
+def audit_package(argv):
+    import bridge
+
+    parser = argparse.ArgumentParser(
+        description="Статический разбор локального проекта Python"
+    )
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--python", action="append", default=[])
+    parser.add_argument("--previous", type=Path)
+    parser.add_argument("--wheel", type=Path)
+    parser.add_argument("--expect", action="append", default=[])
+    args = parser.parse_args(argv)
+    try:
+        info = package_info(bridge.snapshot(args.folder, omit_images=True), args.python)
+        if args.previous:
+            old = package_info(bridge.snapshot(args.previous, omit_images=True))
+            info["removed"] = {
+                k: sorted(set(v) - set(info["exports"].get(k, [])))
+                for k, v in old["exports"].items()
+            }
+        if args.wheel:
+            info["wheel"] = wheel_info(args.wheel, args.expect)
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    except (ValueError, OSError, AttributeError, RecursionError, TypeError):
+        parser.error("Проверьте путь и структуру локального проекта")
+    return 0
+
+
 def main(argv=None):
+    values=sys.argv[1:] if argv is None else argv
+    if values[:1]==["package"]:
+        return audit_package(values[1:])
     parser = argparse.ArgumentParser(
         description="Локальная сверка фиксированных версий Python без сети. Python 3.11+ на Linux."
     )

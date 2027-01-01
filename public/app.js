@@ -68,17 +68,36 @@ function notice(t) {
   clearTimeout(timer);
   timer = setTimeout(() => (box.hidden = true), 4800);
 }
+let interfaceReady=true,returnPoint=null, resumeIndex=0;
+function interfaceState(ready){
+  interfaceReady=ready;
+  const submit=$("#dialogForm:has(#diffTotals) button[type=submit]");
+  if(submit&&!submit.hasAttribute("data-busy"))submit.disabled=!ready;
+  const save=$("[data-a=save]");
+  if(!ready&&save)save.disabled=true;
+}
+function retryNotice(hint){
+  if(!hint)return "";
+  if(/^\d+$/.test(hint))return " · Повторите через "+hint+" с";
+  const when=Date.parse(hint);
+  return Number.isFinite(when)?" · Повторите после "+new Date(when).toLocaleString():"";
+}
+
 async function api(u, data, method = data === undefined ? "GET" : "POST") {
+  if (method!=="GET" && u.startsWith("/api/projects/") && !interfaceReady)
+    throw Error("Обновите интерфейс и проверьте версию проекта.");
   const file = data instanceof File;
   const r = await fetch(u, {
     method,
     headers: {
       "X-Mango": "1",
+      "X-Mango-UI": "2",
       "Content-Type": file ? "application/zip" : "application/json",
     },
     body: file ? data : JSON.stringify(data),
     cache: "no-store",
-  });
+  }).catch(()=>{throw Error("Нет связи с сервером. Проверьте подключение.")});
+  if(r.headers.get("X-Mango-UI") && r.headers.get("X-Mango-UI")!=="2")interfaceState(false);
   const val = await r
     .json()
     .catch(() => ({ detail: "Проверьте связь с сервером" }));
@@ -88,7 +107,7 @@ async function api(u, data, method = data === undefined ? "GET" : "POST") {
       throw Error("Сеанс завершён");
     }
     const endpoint = u.split("?")[0];
-    if (r.status === 404 && project && (
+    if ((r.status === 404 || (r.status===403 && val.detail==="Доступна только текущая копия")) && project && (
       endpoint === url() || endpoint === url("/jobs") ||
       (endpoint.startsWith(url("/")) && val.detail === "Проект недоступен")
     )) {
@@ -97,7 +116,9 @@ async function api(u, data, method = data === undefined ? "GET" : "POST") {
       await reload(null);
       throw Error("Доступ к проекту закрыт");
     }
-    throw Error(val.detail || "Не удалось выполнить операцию");
+    const code=r.headers.get("X-Mango-Incident");
+    const wait=r.status===503 ? r.headers.get("Retry-After") : null;
+    throw Error((val.detail || "Не удалось выполнить операцию")+retryNotice(wait)+(code?" · Код "+code:""));
   }
   return val;
 }
@@ -110,6 +131,7 @@ function dialog(title, html, submit = "", fn = null, wide = false) {
 }
 function clearProjectView(keepDrafts = false) {
   if (!keepDrafts) {
+    articleSteps.clear();briefTemplates.clear();studySession.clear();
     drafts.clear();
     retries.clear();
     lastTransfer=null;priorBundle=null;savedAdvice.clear();
@@ -132,7 +154,7 @@ function clearProjectView(keepDrafts = false) {
 function signIn() {
   epoch++;
   clearProjectView();
-  me = null;
+  me = null;interfaceReady=true;returnPoint=null;
   app.innerHTML = `<div class="authwrap"><form class="auth stack" id="login">${brand}<h1>Вход в мастерскую</h1><p class="muted">Файлы, терминал и помощники ваших проектов</p><label>Логин<input required autocomplete="username" name="name" autofocus></label><label>Пароль<input required type="password" name="password" autocomplete="current-password"></label><div role="alert"></div><button class="primary">Войти ${ico("ChevronRight")}</button></form></div>`;
   api("/api/identity")
     .then((v) => {
@@ -148,7 +170,7 @@ function sidebar() {
   return `<div class="shade" data-a="menu"></div><aside>${brand}${btn("new", "Новый проект", "Plus", "", "new")}<div><div class="hint">Проекты · ${me.projects.length}</div><input id="projectQuery" aria-label="Найти проект" placeholder="Поиск проектов">${me.projects.map((p) => `<button data-a="open" data-id="${p.id}" class="${p.id === project?.id ? "picked" : ""}">${ico(p.id === project?.id ? "FolderOpen" : "Folder")}<span class="cut">${p.pin ? "★ " : ""}${p.archived ? "Архив · " : ""}${esc(p.title)}${me.projects.some((x) => x.id !== p.id && x.title === p.title) ? " · " + esc(p.owner) + " · " + esc(p.id.slice(0, 6)) : ""}</span></button>`).join("")}</div>
  <div class="block">${btn("import", "Импорт ZIP", "ArrowUpFromLine")}${btn("github", "Из GitHub", "Branch")}</div>
  ${project?.rights.snapshot ? btn("leave", "Покинуть проект", "LogOut") : project ? `<div class="block"><div class="hint">Управление</div>${btn("versions", "История версий", "History")}${btn("members", "Участники", "Users")}${btn("plugins", "Расширения", "Boxes")}${btn("usage", "Использование", "Activity")}${btn("events", "Журнал", "List")}${btn("settings", "О проекте", "Settings")}</div>` : ""}
- <div class="row me"><div class="avatar">${esc(me.user[0].toUpperCase())}</div><div class="grow cut">${esc(me.user)}<br><small>Mango Workspace</small></div>${mini("logout", "Выйти", "LogOut")}</div></aside>`;
+ <div class="row me"><div class="avatar">${esc(me.user[0].toUpperCase())}</div><div class="grow cut">${esc(me.user)}<br><small>${esc(me.service.site)}</small></div>${mini("sessions", "Сеансы и готовность", "ShieldCheck")}${mini("logout", "Выйти", "LogOut")}</div></aside>`;
 }
 function editor() {
   return `<div class="card editor"><div class="tabs" role="tablist" aria-label="Файлы проекта">${Object.keys(
@@ -257,7 +279,7 @@ function sync() {
   const left = 262144 - byteSize(endings(code.value, project.files[path]));
   $("#remaining").textContent =
     "UTF-8 · " + left.toLocaleString("ru-RU") + " Б";
-  if (save) save.disabled = !dirty() || left < 0;
+  if (save) save.disabled = !interfaceReady || !dirty() || left < 0;
 }
 const statusText = {
   queued: "В очереди",
@@ -371,6 +393,8 @@ async function reload(id = project?.id, next = path) {
   let tick = ++epoch;
   clearInterval(watch);
   const state = await api("/api/me");
+  if(epoch===tick)interfaceState(state.uiVersion===2);
+  state.service=await api("/api/availability");
   if (epoch !== tick) return;
   if (project && (me.user !== state.user || !state.projects.some((p) => p.id === project.id))) {
     clearProjectView();
@@ -401,6 +425,7 @@ async function reload(id = project?.id, next = path) {
         ? "main.py"
         : Object.keys(data.files)[0]);
   render();
+  updateBulletin(state.service.bulletin);
   watch = setInterval(
     () =>
       refreshJobs(tick).catch((e) => {
@@ -414,7 +439,11 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && project) refreshJobs().catch((err) => notice(err.message));
 });
 async function refreshJobs(tick = epoch) {
-  if (!project || project.rights.snapshot || tick !== epoch) return;
+  if (!project || tick !== epoch) return;
+  if (project.rights.snapshot) {
+    await api(url());
+    return;
+  }
   const head = historyRows[0],
     seq = ++pollSequence;
   // Refresh older entries too. Deletion or expiry need not change the newest row.
@@ -448,6 +477,7 @@ async function compare(args, text, label, onApply) {
     onApply,
     true,
   );
+  interfaceState(interfaceReady);
 }
 async function change(name, text, extra = {}) {
   if (!allowSave()) return;
@@ -697,6 +727,20 @@ async function act(a, id) {
     !lose()
   )
     return;
+  if (a === "endSession") {
+    await api("/api/sessions/"+id+"/close",{});
+    a="sessions";
+  }
+  if (a==="sessions") {
+    const service=await api("/api/availability");
+    const rows=await api("/api/sessions");
+    const fmt=t=>new Date(1000*t).toLocaleString();
+    return dialog("Сеансы и готовность",
+      "<p>Редактор и встроенная проверка доступны. Терминал "+(service.terminal?"доступен":"недоступен")+
+      (service.verified?" · проверено "+fmt(service.verified):"")+"</p>"+
+      (matchMedia("(display-mode: standalone)").matches?"<p>Приложение уже установлено.</p>":"<p id=installStatus>"+(!("serviceWorker" in navigator)||!window.isSecureContext?"Установка недоступна. Добавьте обычную закладку.":"В меню браузера выберите установку приложения. Если кнопки нет, добавьте обычную закладку.")+"</p>")+
+      rows.map(r=>'<div class="spread entry">До '+fmt(r.until)+" · "+esc(r.ref.slice(0,6))+(r.current?" · Этот сеанс":btn("endSession","Закрыть","X",r.ref))+"</div>").join(""));
+  }
   if (a === "logout") {
     await api("/api/logout", {});
     signIn();
@@ -830,7 +874,10 @@ async function proposal(text) {
   const original = path,
     version = project.rev,
     pid = project.id;
-  return compare({ path, text }, path, "Предложенные изменения", async () => {
+  const frozen=briefTemplates.get(JSON.stringify([me.user,project.id,path]))?.frozen||"";
+  const changed=protectedChanges(project.files[path],text,frozen);
+  const label=changed.length?"Проверьте защищённые функции · "+changed.join(", "):"Предложенные изменения";
+  return compare({ path, text }, path, label, async () => {
     if (
       project.id !== pid ||
       version !== project.rev ||
@@ -1002,6 +1049,7 @@ document.addEventListener("submit", async (e) => {
   if (!button || button.disabled) return;
   const d = Object.fromEntries(new FormData(f));
   button.disabled = true;
+  button.dataset.busy='1';
   try {
     if (f.id === "login") {
       await api("/api/login", d);
@@ -1013,7 +1061,8 @@ document.addEventListener("submit", async (e) => {
     if (issue) issue.textContent = err.message;
     else notice(err.message);
   } finally {
-    button.disabled = false;
+    delete button.dataset.busy;
+    button.disabled = !interfaceReady && !!f.querySelector("#diffTotals");
     if (f.id === "ask") guardQuestion();
   }
 });
@@ -1050,9 +1099,80 @@ window.addEventListener("beforeunload", (e) => {
     e.returnValue = true;
   }
 });
+function offerUpgrade(probe) {
+  if (!probe.waiting || document.querySelector("#updateApp")) return;
+  const action=document.createElement("button");
+  action.id="updateApp";action.type="button";
+  action.textContent="Доступно обновление · перезапустить";
+  document.body.append(action);
+  action.onclick=()=>{
+    if(dirty()||askPending||modal.open||drafts.size){
+      notice("Сначала сохраните правки и завершите работу с вопросами.");
+      return;
+    }
+    if(!probe.waiting)return location.reload();
+    navigator.serviceWorker.addEventListener("controllerchange",()=>{
+      if(!dirty()&&!askPending&&!modal.open&&!drafts.size)location.reload();
+    },{once:true});
+    probe.waiting.postMessage("activate");
+  };
+}
 if ("serviceWorker" in navigator)
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  navigator.serviceWorker.register("/sw.js").then(probe=>{
+    offerUpgrade(probe);
+    probe.addEventListener("updatefound",()=>probe.installing?.addEventListener("statechange",()=>offerUpgrade(probe)));
+  }).catch(() => {});
 reload().catch((err) => {
   signIn();
   if (err.message !== "Войдите в рабочую область") notice(err.message);
+});
+
+
+function updateBulletin(item) {
+  document.querySelector("#serviceNotice")?.remove();
+  if (!item || item.until*1000<=Date.now()) return;
+  const element=document.createElement("div");
+  element.id="serviceNotice";element.setAttribute("role","status");element.className="entry";
+  element.textContent=item.text;
+  document.querySelector("aside")?.prepend(element);
+  setTimeout(()=>element.remove(),Math.min(2147483647,item.until*1000-Date.now()));
+}
+setInterval(async()=>{
+  if(!me || document.hidden)return;
+  try{updateBulletin((await api("/api/availability")).bulletin)}catch{}
+},30000);
+
+
+async function resumeWorkspace(){
+  if(!project)return;
+  const snap=project, id=++resumeIndex;
+  interfaceState(false);
+  try {
+    const current=await api(url());
+    if(project!==snap||id!==resumeIndex)return;
+    if(current.rev!==snap.rev)throw Error("На сервере новая версия. Сохраните черновик и обновите страницу.");
+    const health=await fetch("/health",{cache:"no-store"});
+    if(project!==snap||id!==resumeIndex)return;
+    if(!health.ok||health.headers.get("X-Mango-UI")!=="2")
+      throw Error("Обновите интерфейс после сохранения черновика.");
+    interfaceState(true);
+    sync();
+  }catch(e){if(project===snap&&id===resumeIndex)notice(e.message);}
+}
+document.addEventListener("resume",resumeWorkspace);
+window.addEventListener("pageshow",e=>{if(e.persisted)resumeWorkspace()});
+
+
+window.addEventListener("offline",()=>{
+  if(project)returnPoint={user:me.user,id:project.id,section:tab};
+});
+window.addEventListener("online",async()=>{
+  const state=returnPoint;returnPoint=null;
+  if(!state||state.user!==me?.user||state.id!==project?.id)return;
+  try{
+    const valid=await api("/api/me");
+    if(valid.user!==state.user){signIn();return}
+    await resumeWorkspace();
+    if(project?.id===state.id&&interfaceReady)act("tab",state.section);
+  }catch(e){notice(e.message)}
 });

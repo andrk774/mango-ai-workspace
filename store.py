@@ -57,6 +57,25 @@ CREATE TABLE IF NOT EXISTS authors(job TEXT PRIMARY KEY REFERENCES usage ON DELE
 CREATE INDEX IF NOT EXISTS limits ON usage(owner,ts);
 CREATE INDEX IF NOT EXISTS work ON jobs(status,created);
 CREATE INDEX IF NOT EXISTS timeline ON events(project,id);
+CREATE TABLE IF NOT EXISTS former_members(
+  project TEXT REFERENCES projects ON DELETE CASCADE,
+  name TEXT REFERENCES users ON DELETE CASCADE,PRIMARY KEY(project,name));
+CREATE TABLE IF NOT EXISTS absent(name TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,until INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS receipts(job TEXT PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,digest TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS transitions(seq INTEGER PRIMARY KEY,job TEXT REFERENCES jobs ON DELETE CASCADE,stage TEXT,ts INTEGER);
+CREATE INDEX IF NOT EXISTS job_transitions ON transitions(job,seq);
+CREATE TABLE IF NOT EXISTS incidents(seq INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,code TEXT,version TEXT,operation TEXT,status INTEGER,ms INTEGER);
+CREATE TABLE IF NOT EXISTS advice(code TEXT PRIMARY KEY,text TEXT,until INTEGER);
+CREATE TRIGGER IF NOT EXISTS forget_advice AFTER DELETE ON incidents WHEN OLD.code IS NOT NULL BEGIN
+  DELETE FROM advice WHERE code=OLD.code;
+END;
+CREATE TABLE IF NOT EXISTS bulletin(id INTEGER PRIMARY KEY CHECK(id=1),text TEXT,until INTEGER);
+CREATE TRIGGER IF NOT EXISTS accepted AFTER INSERT ON jobs BEGIN
+  INSERT INTO transitions(job,stage,ts) VALUES(NEW.id,NEW.status,NEW.created);
+END;
+CREATE TRIGGER IF NOT EXISTS progressed AFTER UPDATE OF status ON jobs WHEN NEW.status<>OLD.status BEGIN
+  INSERT INTO transitions(job,stage,ts) VALUES(NEW.id,NEW.status,NEW.updated);
+END;
 CREATE TABLE IF NOT EXISTS worker(id INTEGER PRIMARY KEY,seen INTEGER,providers TEXT);
 """
 
@@ -154,7 +173,37 @@ def login(name, raw, addr):
         return session(c, name)
 
 
+def absent_until(c,name):
+    row=c.execute("SELECT until FROM absent WHERE name=? AND until>?",(name,now())).fetchone()
+    return row[0] if row else None
+
+
+def member_active(c,pid,name):
+    rules=permissions(c,pid,name)
+    return not absent_until(c,name) and (rules.get("until") or 2**63)>now()
+
+
+def availability(name,until):
+    with db(True) as c:
+        if not c.execute("SELECT 1 FROM users WHERE name=?",(name,)).fetchone():
+            raise ValueError("Неизвестный пользователь")
+        if until is not None:
+            c.execute("DELETE FROM absent WHERE name=?",(name,))
+        if until is not None and until>now():
+            c.execute("INSERT INTO absent VALUES(?,?)",(name,until))
+            c.execute("DELETE FROM sessions WHERE name=?",(name,))
+            c.execute("UPDATE jobs SET status='cancelled',lease=NULL,updated=? WHERE author=? AND status IN ('queued','running')",(now(),name))
+        return dict(name=name,until=absent_until(c,name),
+                    owned=[dict(id=p[0],title=p[1],sole_owner=True) for p in c.execute("SELECT id,title FROM projects WHERE owner=?",(name,))],
+                    assignments=[dict(row) for row in c.execute("""SELECT r.project,r.rev,r.reviewer,d.replacement
+                        FROM reviews r LEFT JOIN delegates d USING(project,rev,reviewer)
+                        WHERE r.verdict='pending' AND (r.reviewer=? OR d.replacement=?)""",(name,name))])
+
+
+
 def session(c, name):
+    if absent_until(c,name):
+        error("Вход временно недоступен",403)
     t = token()
     c.execute("DELETE FROM sessions WHERE expires<=?", (now(),))
     c.execute("INSERT INTO sessions VALUES(?,?,?)", (digest(t), name, now() + 43200))
@@ -172,7 +221,7 @@ def user(c, req):
         "SELECT name FROM sessions WHERE hash=? AND expires>?",
         (digest(req.cookies.get(COOKIE, "")), now()),
     ).fetchone()
-    if not row:
+    if not row or absent_until(c,row[0]):
         error("Войдите в рабочую область", 401)
     return row[0]
 
@@ -182,7 +231,7 @@ def role(c, name, pid, level="read", rev=None):
         """SELECT p.*,CASE WHEN p.owner=? THEN 'owner' ELSE m.role END role FROM projects p LEFT JOIN members m ON m.project=p.id AND m.name=? WHERE p.id=?""",
         (name, name, pid),
     ).fetchone()
-    if not row or not row["role"]:
+    if not row or not row["role"] or not member_active(c,pid,name):
         error("Проект недоступен", 404)
     if (
         level == "owner"

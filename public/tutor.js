@@ -62,7 +62,9 @@ const TutorKit = (() => {
       );
       for (let n = +m[1]; n <= +(m[2] ?? m[1]); n++) allowed.add(n);
     }
-    const answers = text(raw.answers, 48000).split("\n---\n");
+    const encoded=text(raw.answers,48000);
+    const answers=encoded.startsWith("json:")?JSON.parse(encoded.slice(5)):encoded.split("\n---\n");
+    ok(Array.isArray(answers)&&answers.length&&answers.every(a=>typeof a==="string"),"Проверьте JSON эталонов");
     ok(
       answers.length <= 8 && new Set(answers).size === answers.length,
       "До восьми разных эталонов",
@@ -270,6 +272,8 @@ const TutorKit = (() => {
   };
 })();
 
+const studySession=new Map();
+
 function tutorPanel() {
   const K = TutorKit,
     q = (id) => document.getElementById("t" + id);
@@ -295,7 +299,7 @@ function tutorPanel() {
     ["allowed", "Строки для правки, например 2, 4-5", 1, 160],
     [
       "answers",
-      "Правильные варианты целиком. Разделяйте строкой из трёх дефисов",
+      "Правильные варианты целиком. Разделяйте строкой из трёх дефисов или укажите json: и массив строк",
       9,
       48000,
     ],
@@ -305,15 +309,27 @@ function tutorPanel() {
   dialog(
     "Учебная мастерская",
     `
-   <p>Текстовая проверка по образцам наставника, включая пробелы. Код не запускается. Все работы останутся здесь до закрытия окна. Скачайте нужное перед выходом.</p>
+   <p>Текстовая проверка по образцам наставника, включая пробелы. Код не запускается. Скачайте работы до закрытия окна. Можно явно оставить один черновик решения до выхода из проекта на этой вкладке.</p>
    ${open("Наставнику · подготовить упражнение")}
    ${area("Bundle", "Обмен заданием JSON · содержит эталоны и подсказки", 3, 154000)}
    ${b("BundleGet", "Сформировать текст задания")}${b("BundleSet", "Заполнить поля из текста задания")}
    <p>Подготовьте от 2 до 30 непустых строк. Варианты должны менять одинаковое число строк. Для нового задания начнётся отдельное сравнение группы.</p>
    ${fields.map(([id, label, rows, max]) => area(id, label, rows, max)).join("")}
    ${b("Create", "Открыть копию для ученика")}${p("Created")}${end}
+   <pre id="tPrintSheet"></pre><div>${b("Print","Распечатать задание")}${b("PrintKey","Напечатать ключ отдельно")}</div>
+   ${open("Удаление лишней строки")}
+   <pre>1. n = 7
+2. other = n + 1
+3. print(n)</pre>
+   <label>Номер строки без влияния на ответ<input id="tUseless" type="number" min="1" max="3"></label>
+   ${b("RemoveOne","Проверить выбор")}${p("Removed")}${end}
+   ${open("Оценка наставника")}
+   <p>Решение, объяснение и краевой случай. Отметьте выполненное и задайте баллы.</p>
+   ${["Решение","Объяснение","Краевой случай"].map((name,i)=>'<label><input type="checkbox" id="tDone'+i+'">'+name+'<input id="tWeight'+i+'" type="number" min="1" max="100" value="1"></label>').join("")}
+   ${b("GradeWork","Записать баллы")}${p("Score")}${end}
    <h3 id="tTitle"></h3><pre id="tView"></pre>
    ${area("Draft", "Исправьте учебную копию", 7, 12000)}
+   <div>${b("Pause","Оставить черновик")}${b("Resume","Продолжить черновик")}${b("Forget","Забыть черновик")}</div>${p("Progress")}
    ${p("Diff")}<div class="row">${b("Check", "Проверить правку")}${b("Reset", "Сбросить правку")}</div>
    ${p("Hint")}
    ${area("Stop", "Когда алгоритм завершится?")}${area("Edge", "Какой краевой случай стоит проверить?")}
@@ -335,6 +351,16 @@ function tutorPanel() {
     ${b("Begin", "Начать заново")}${p("Frame")}
     <div class="row">${b("Back", "Назад")}${b("Next", "Следующий шаг")}</div>
    ${end}
+   ${open("Прогноз и разбор алгоритма")}
+     <p>Какой список получим в конце выбранного выше примера? Введите ответы через запятую.</p>
+     <input id="tPredict" aria-label="Ваш прогноз">
+     <label><input id="tConfident" type="checkbox"> Уверен в ответе</label>
+     ${b("Forecast","Показать итог")}${p("ReviewForecast")}
+     <p>Утверждение «Отбор только положительных чисел всегда сохраняет длину списка». Выберите контрпример.</p>
+     <select id="tCounter"><option>1, 2</option><option>0, 1</option></select>
+     ${b("CheckCounter","Сверить пример")}${p("CounterView")}
+     ${b("Swap","Поменяться ролями")}${p("Partner")}
+   ${end}
    ${open("Карточки · разберите последнюю неудачную проверку")}
      <label>Дата повторения<input type="date" id="tDate"></label>
      ${b("Card", "Создать из ошибки")}${p("Cards")}
@@ -344,7 +370,7 @@ function tutorPanel() {
      ${p("Collection")}${b("Save", "Скачать работы JSON")}
    ${end}
    ${open("Группа · добровольное сравнение одной задачи")}
-    <p>Показывайте только этот раздел. В группе видны совпавшие образцы без личных пояснений. Каждая загрузка считается отдельно. Для раздельной работы передайте наставнику только текст из поля «Копия для группы».</p>
+    <p>Показывайте только этот раздел. В группе видны совпавшие образцы без личных пояснений. Повторяющиеся копии учитываются один раз. Для раздельной работы передайте наставнику только текст из поля «Копия для группы».</p>
     ${area("Copy", "Копия для группы · после сдачи с согласием", 3, 60000)}
     ${area("Import", "Вставьте одну добровольно переданную копию JSON", 3, 60000)}
     ${b("Compare", "Проверить и добавить к сравнению")}
@@ -355,6 +381,8 @@ function tutorPanel() {
     null,
     true,
   );
+  const sessionKey=JSON.stringify([me.user,project.id]);
+  let conditions={...K.sample};
   let task = K.lesson(),
     attempts = 0,
     wrong = "",
@@ -528,13 +556,46 @@ function tutorPanel() {
     say("Created", "Проверьте образцы и откройте копию для ученика");
   });
   on("Create", () => {
-    task = K.lesson(
-      Object.fromEntries(fields.map(([id]) => [id, q(id).value])),
-    );
+    const raw=Object.fromEntries(fields.map(([id]) => [id, q(id).value]));
+    const next=K.lesson(raw);
+    if(q("Draft").value!==task.source.join("\n")&&JSON.stringify(raw)!==JSON.stringify(conditions)&&
+       !confirm("Условие изменилось. Начать новую редакцию? Отмена оставит прежнюю работу для отдельного завершения."))return;
+    task=next;conditions=raw;
     group = [];
+    imports.clear();
     restart();
     say("Created", "Новая копия готова");
   });
+  function resumeOptions(){
+    q("Resume").disabled=q("Forget").disabled=!studySession.has(sessionKey);
+  }
+  on("Pause",()=>{
+    if(studySession.has(sessionKey)&&!confirm("Заменить предыдущий черновик?"))return;
+    studySession.set(sessionKey,{conditions,draft:q("Draft").value,edge:q("Edge").value,stop:q("Stop").value,attempts});
+    resumeOptions();
+    say("Progress","Черновик сохранён в памяти вкладки. При выходе он будет удалён.");
+  });
+  on("Forget",()=>{
+    studySession.delete(sessionKey);
+    resumeOptions();
+    say("Progress","Черновик удалён");
+  });
+  on("Resume",()=>{
+    const saved=studySession.get(sessionKey);
+    if(!saved)return;
+    if(JSON.stringify(saved.conditions)!==JSON.stringify(conditions)){
+      if(!confirm("Условие изменилось. Завершить старую редакцию отдельно? Текущая работа в этом окне будет заменена."))return;
+    }else if(q("Draft").value!==task.source.join("\n")&&!confirm("Вернуться к сохранённой копии?"))return;
+    conditions=saved.conditions;
+    task=K.lesson(conditions);
+    for(const [id] of fields)q(id).value=conditions[id];
+    group=[];imports.clear();restart();
+    attempts=saved.attempts;q("Draft").value=saved.draft;
+    q("Edge").value=saved.edge;q("Stop").value=saved.stop;
+    diff();
+    say("Progress","Восстановлен черновик. Согласие на обмен необходимо отметить заново.");
+  });
+  resumeOptions();
   q("Draft").oninput = diff;
   on("Check", check);
   on("Reset", () => {
@@ -579,7 +640,7 @@ function tutorPanel() {
     say(
       "Collection",
       portfolio
-        .map((x) => [x.title, x.code, x.stop, x.edge].join("\n"))
+        .map((x) => x.total?x.title+" · "+x.earned+" из "+x.total:[x.title, x.code, x.stop, x.edge].join("\n"))
         .join("\n\n"),
     );
     compare();
@@ -600,7 +661,10 @@ function tutorPanel() {
     } catch {
       throw Error("Ожидается копия для группы в формате JSON");
     }
-    group.push(K.readCopy(task, copy));
+    const checked=K.readCopy(task, copy);
+    if(imports.has(checked.variant))throw Error("Такой ответ уже загружен");
+    imports.add(checked.variant);
+    group.push(checked);
     q("Import").value = "";
     compare();
   });
@@ -651,6 +715,37 @@ function tutorPanel() {
     step = 0;
     frame();
   }
+  on("RemoveOne",()=>say("Removed",q("Useless").value==="2"?"Верно. Значение other далее не читается.":"Проверьте, где задаётся и используется n."));
+  for(const [key,withAnswers] of [["Print",false],["PrintKey",true]])on(key,()=>{
+    say("PrintSheet",task.title+"\n"+(withAnswers?task.answers.join("\n\n"):task.source.join("\n")+"\n\nЗаметки\n__________________\n__________________"));
+    window.print();say("PrintSheet","");
+  });
+  on("GradeWork",()=>{
+    let total=0,earned=0;
+    for(let i=0;i<3;i++){
+      const weight=+q("Weight"+i).value;
+      if(!Number.isInteger(weight)||weight<1||weight>100)throw Error("Допустимо от 1 до 100 баллов.");
+      total+=weight;if(q("Done"+i).checked)earned+=weight;
+    }
+    if(portfolio.length>=100)throw Error("Скачайте портфолио и откройте тренажёр заново.");
+    portfolio.push({title:task.title,earned,total});
+    say("Score",earned+" из "+total+" · сохранено в портфолио");
+  });
+  let listener=false;
+  const mistakes=new Map(),imports=new Set();
+  on("Swap",()=>{
+    listener=!listener;
+    say("Partner",listener?"Слушатель · Что произойдёт на пустом входе?":"Автор · Почему выбран этот порядок действий?");
+  });
+  on("Forecast",()=>{
+    const algo=q("Algorithm").value;
+    const actual=K.trace(algo,q("Numbers").value).at(-1).values.join(", ");
+    const guess=q("Predict").value.trim();
+    const ok=guess.replaceAll(" ","")===actual.replaceAll(" ","");
+    if(!ok&&q("Confident").checked)mistakes.set(algo,(mistakes.get(algo)||0)+1);
+    say("ReviewForecast","Прогноз ["+guess+"] · эталон ["+actual+"] · "+(ok?"Верно":"Сверьте шаги")+" · уверенных ошибок по теме "+(mistakes.get(algo)||0));
+  });
+  on("CheckCounter",()=>say("CounterView",q("Counter").value==="0, 1"?"Верно. Ноль исключён, длина меняется с 2 на 1.":"Оба числа проходят отбор."));
   on("Begin", begin);
   for (const id of ["Algorithm", "Numbers"])
     q(id).oninput = () => {

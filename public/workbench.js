@@ -316,7 +316,13 @@ function navigation() {
       btn("lineTools","Строки и клавиатура")+
       btn("readPanel", "Строка и лупа") +
       btn("enclose", "Расширить выделение") +
+      btn("parallelReports","Части запуска JUnit")+
       btn("junit", "Сравнить JUnit") +
+      (!project.rights.snapshot ? btn("traceLog","Стек вызовов Python") : "")+
+      (writable() ? btn("taskBrief","Условия задачи") : "")+
+    btn("focusReader","Чтение по фрагментам")+btn("singleSwitch","Один переключатель")+
+      btn("localTable", "Проверить CSV") +
+      btn("routerHistory", "Журнал Mango Router") +
       btn("inspectData", "Проверить API и переводы") +
       btn("climateSample", "Данные для Mango Studio") +
       btn("back", "Назад") +
@@ -741,6 +747,8 @@ function memberDialog(member) {
         esc(m.name) +
         " · " +
         (m.rights.snapshot ? "Текущий снимок" : roles[m.role]) +
+        (m.rights.until ? " · до "+new Date(m.rights.until*1000).toLocaleString() : "") +
+        (m.rights.reviewAfter*1000<Date.now() ? " · пересмотрите права" : "") +
         (owner()
           ? '<div class="row">' +
             btn("editRights", "Права", "", m.name) +
@@ -771,9 +779,11 @@ function memberDialog(member) {
       "Разрешить ZIP. Запрет не мешает ручному копированию",
       rights.archive !== false,
     ) +
+    field("until","Доступ до, по UTC",rights.until ? new Date(rights.until*1000).toISOString().slice(0,16) : "",'type="datetime-local"') +
+    field("reason","Основание для журнала проекта",rights.reason||"","maxlength=120") +
     "<small>Для редакторов</small>" +
-    checked("shell", "Терминал", rights.shell !== false) +
-    checked("ollama", "Передача кода в Ollama", rights.ollama !== false) +
+    checked("shell", "Терминал", rights.shell === true) +
+    checked("ollama", "Передача кода в Ollama", rights.ollama === true) +
     checked("tools", "Настройка встроенных проверок", rights.tools) +
     field("folder", "Рабочая папка, например docs", rights.folder) +
     field(
@@ -794,6 +804,7 @@ function memberDialog(member) {
     (d) =>
       access({
         ...d,
+        until: d.until ? Date.parse(d.until+"Z")/1000 : null,
         shell: !!d.shell,
         ollama: !!d.ollama,
         archive: !!d.archive,
@@ -927,55 +938,79 @@ async function saveFile(note = "") {
     $("#dialogForm textarea").value = code.value;
   }
 }
+function splitCells(line) {
+  const cells=[""];
+  for(let i=0;i<line.length;i++){
+    if(line[i]==="\\" && /[\\|]/.test(line[i+1]||""))cells[cells.length-1]+=line[++i];
+    else if(line[i]==="|")cells.push("");
+    else cells[cells.length-1]+=line[i];
+  }
+  if(cells[0]==="")cells.shift();
+  if(cells.at(-1)==="")cells.pop();
+  return cells;
+}
 function markdown(text) {
-  let code = false;
-  const parts = [],
-    lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (/^```/.test(line)) {
-      code = !code;
+  const lines=text.split("\n"),parts=[],refs=new Set(),notes=new Set();
+  const inline=value=>value.split(/(\x60[^\x60]*\x60)/).map((word,j)=>{
+    if(j%2)return "<code>"+esc(word.slice(1,-1))+"</code>";
+    return esc(word).replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>");
+  }).join("");
+  const row=(line,tag)=>"<tr>"+splitCells(line).map(c=>"<"+tag+">"+inline(c.trim())+"</"+tag+">").join("")+"</tr>";
+  for(let i=0;i<lines.length;i++){
+    const line=lines[i],fence=/^ {0,3}(\x60{3,}|~{3,})/.exec(line);
+    if(fence){
+      const block=[],close=new RegExp("^ {0,3}"+fence[1][0]+"{"+fence[1].length+",}\\s*$");
+      while(++i<lines.length&&!close.test(lines[i]))block.push(lines[i]);
+      parts.push('<div><button type="button" data-copy-block>Скопировать код</button><pre><code>'+esc(block.join("\n"))+'</code></pre></div>');
       continue;
     }
-    const heading = line.match(/^(#{1,6}) (.*)/);
-    if (code) parts.push("<pre>" + esc(line) + "</pre>");
-    else if (heading)
-      parts.push(
-        "<h" +
-          heading[1].length +
-          ">" +
-          esc(heading[2]) +
-          "</h" +
-          heading[1].length +
-          ">",
-      );
-    else if (line.includes("|") && /^[ |:-]+$/.test(lines[i + 1] || "")) {
-      const row = (line, tag) =>
-        "<tr>" +
-        line
-          .replace(/^\||\|$/g, "")
-          .split("|")
-          .map((t) => "<" + tag + ">" + esc(t.trim()) + "</" + tag + ">")
-          .join("") +
-        "</tr>";
-      parts.push("<table>" + row(line, "th"));
-      i++;
-      while (lines[i + 1]?.includes("|")) parts.push(row(lines[++i], "td"));
-      parts.push("</table>");
-    } else
-      parts.push(
-        "<p>" +
-          esc(line).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>") +
-          "</p>",
-      );
+    for(const m of line.matchAll(/\[\^([^\]\s]{1,80})\](:?)/g))(m[2]?notes:refs).add(m[1]);
+    const heading=line.match(/^(#{1,6}) (.*)/),step=line.match(/^(\s*)(\d{1,8})[.)] (.*)/),task=line.match(/^[-*] \[([ xX])\] (.*)/);
+    if(heading)parts.push("<h"+heading[1].length+">"+inline(heading[2])+"</h"+heading[1].length+">");
+    else if(line.includes("|") && /^[ |:-]+$/.test(lines[i+1]||"") && lines[i+1].includes("-")){
+      parts.push('<div class="readTable"><table>'+row(line,"th"));i++;
+      while(lines[i+1]?.includes("|"))parts.push(row(lines[++i],"td"));
+      parts.push("</table></div>");
+    }else if(step){
+      const depth=Math.min(8,Math.floor(step[1].replaceAll("\t","    ").length/2));
+      parts.push("<div>".repeat(depth)+'<ol start="'+step[2]+'"><li>'+inline(step[3])+"</li></ol>"+"</div>".repeat(depth));
+    }else if(task){
+      parts.push('<label><input type="checkbox" data-step="'+i+'" '+(task[1]!==" "?"checked":"")+">"+inline(task[2])+"</label>");
+    }else if(line.trim())parts.push('<p><button type="button" data-line="'+(i+1)+'" title="Открыть строку">'+(i+1)+"</button> "+inline(line)+"</p>");
   }
+  for(const key of refs)if(!notes.has(key))parts.push("<p>Нет пояснения · "+esc(key)+"</p>");
+  for(const key of notes)if(!refs.has(key))parts.push("<p>Сноска не используется · "+esc(key)+"</p>");
   return parts.join("");
 }
+const articleSteps=new Map();
+function renderMarkdown(code){
+  dialog(path,'<p>Снимок № '+project.rev+(code.value!==project.files[path]?" · черновик":"")+
+    '</p><button type="button" id="printArticle">Печать</button><div class="markdown">'+markdown(code.value)+'</div>',"",null,true);
+  $("#printArticle").onclick=()=>window.print();
+  for(const b of document.querySelectorAll("[data-copy-block]"))b.onclick=async()=>{
+    try{await navigator.clipboard.writeText(b.nextElementSibling.textContent);b.textContent="Скопировано";}
+    catch{b.textContent="Выделите текст для копирования";}
+  };
+  for(const b of document.querySelectorAll(".markdown [data-line]"))b.onclick=()=>jump(path,+b.dataset.line,1,code.value.split("\n")[+b.dataset.line-1].length);
+  for(const b of document.querySelectorAll(".markdown [data-step]")){
+    const k=JSON.stringify([me.user,project.id,path,project.rev,b.dataset.step]);
+    b.checked=articleSteps.get(k)??b.checked;
+    b.onchange=()=>articleSteps.set(k,b.checked);
+  }
+}
+
 async function workbench(action, id) {
   const code = $("#code"),
     rev = project.rev;
   const selectedVersion = () => +$("#dialogForm [name=target]").value;
   switch (action) {
+    case "focusReader":return focusReader();
+    case "singleSwitch":return singleSwitch();
+    case "parallelReports": return parallelReports();
+    case "traceLog":return traceDialog();
+    case "taskBrief":return taskBrief();
+    case "localTable": return localTable();
+    case "routerHistory": return routerHistory();
     case "reviewRoom": return reviewRoom();
     case "skillQueue": return skillQueue();
     case "guardPanel": return guardPanel();
@@ -1082,14 +1117,7 @@ async function workbench(action, id) {
         null,
         true,
       );
-    case "markdown":
-      return dialog(
-        path,
-        '<div class="markdown">' + markdown(code.value) + "</div>",
-        "",
-        null,
-        true,
-      );
+    case "markdown": return renderMarkdown(code);
     case "context":
       return contextDialog();
     case "shellOptions":

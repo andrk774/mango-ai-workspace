@@ -1,6 +1,7 @@
 """Run Chromium on a disposable instance, no external endpoints."""
 
 import sys
+import re
 import json
 import io
 import zipfile
@@ -19,7 +20,7 @@ shots = Path(os.getenv("SHOTS", root / "var/shots"))
 shots.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory() as tmp:
     env = dict(WORKSPACE_HOME=tmp, PATH=os.environ["PATH"], PYTHONUNBUFFERED="1",
-               CLOUD_USERS="maria", PYTHONDONTWRITEBYTECODE="1")
+               WORKSPACE_LABEL="Учебный класс", CLOUD_USERS="maria", PYTHONDONTWRITEBYTECODE="1")
 
     def worker_once():
         subprocess.run(
@@ -79,9 +80,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 time.sleep(0.15)
         with sync_playwright() as d:
             browser = d.chromium.launch(executable_path=os.getenv("WORKSPACE_CHROMIUM", "/usr/bin/chromium") or None)
-            page = browser.new_page(
+            page = browser.new_context(
                 locale="ru-RU", viewport=dict(width=1440, height=940)
-            )
+            ).new_page()
+            external = []
+            def disallow(route):
+                external.append(route.request.url.split("/", 3)[2])
+                route.abort()
+            page.context.route(re.compile(r"^https?://(?!127\.0\.0\.1:" + str(port) + r"/)"), disallow)
             errors = []
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.set_default_timeout(6000)
@@ -115,6 +121,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 submit()
                 page.wait_for_selector("#code")
                 snap("editor")
+                from release_browser import verify_ui
+                verify_ui(page,act)
                 act("navigate")
                 act("guardPanel")
                 page.click("#dialogForm [type=submit]")
@@ -789,6 +797,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 act("menu")
                 act("logout")
                 page.wait_for_selector("#login")
+                assert not external, external
                 assert not errors, errors
                 print(
                     "PASS sign in, two projects, editor, permissions, assistant, tools, version restore, ZIP, logout, 10 widths"

@@ -3,6 +3,8 @@ from contextlib import asynccontextmanager
 import json
 import asyncio
 import logging
+import time
+import sqlite3
 import manage
 import operations
 import os
@@ -42,6 +44,7 @@ async def snapshots():
 async def lifespan(app):
     with operations.lease():
         s.setup()
+        operations.incident("startup",0,0)
         task = asyncio.create_task(snapshots())
         try:
             yield
@@ -77,7 +80,22 @@ async def guard(req, call_next):
             return JSONResponse({"detail": "Запрос отклонён"}, 403)
         if not 0 <= size <= (4194304 if req.url.path == "/api/import" else 1048576):
             return JSONResponse({"detail": "Слишком большой запрос"}, 413)
+    if req.method not in ("GET","HEAD") and req.headers.get("X-Mango-UI", "" if "sec-fetch-site" in req.headers else "2")!="2":
+        return JSONResponse({"detail":"Обновите версию интерфейса перед отправкой."},409,
+                            headers={"X-Mango-UI":"2","Cache-Control":"no-store"})
+    started=time.monotonic()
     resp = await call_next(req)
+    if req.url.path.startswith("/api/") and (resp.status_code>=400 or req.method!="GET"):
+        route=getattr(req.scope.get("route"),"path","unknown")
+        try:
+            code=await run_in_threadpool(operations.incident,req.method+" "+route,resp.status_code,(time.monotonic()-started)*1000)
+            if code:
+                resp.headers["X-Mango-Incident"]=code
+        except sqlite3.Error:
+            logging.warning("Недоступен журнал диагностики")
+    if resp.status_code==503:
+        resp.headers.setdefault("Retry-After","30")
+    resp.headers["X-Mango-UI"]="2"
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -143,6 +161,39 @@ def logout(req: Request, res: Response):
     return {"ok": True}
 
 
+@app.get("/api/sessions")
+def sessions(req: Request):
+    with s.db() as c:
+        user=s.user(c,req)
+        current=s.digest(req.cookies.get(s.COOKIE,""))
+        return [dict(ref=s.digest(token),until=expiry,current=token==current)
+                for token,expiry in c.execute("SELECT hash,expires FROM sessions WHERE name=? AND expires>? ORDER BY expires DESC",(user,s.now()))]
+
+
+@app.post("/api/sessions/{ref}/close")
+def close_session(req:Request,ref:str):
+    with s.db(True) as c:
+        user=s.user(c,req)
+        for (token,) in c.execute("SELECT hash FROM sessions WHERE name=?",(user,)):
+            if s.digest(token)==ref:
+                c.execute("DELETE FROM sessions WHERE hash=?",(token,))
+                return {"ok":True}
+    s.error("Сеанс уже закрыт",404)
+
+
+@app.get("/api/availability")
+def readiness(req:Request):
+    with s.db() as c:
+        name=s.user(c,req)
+        _,online=assist.providers(c,name)
+        message=c.execute("SELECT text,until FROM bulletin WHERE until>?",(s.now(),)).fetchone()
+        tools=json.loads(c.execute("SELECT providers FROM worker WHERE id=1").fetchone()[0]).get("tools",{}) if online else {}
+        return dict(editor=True,local=True,terminal=online,verified=tools.get("verified"),
+                    site=os.getenv("WORKSPACE_LABEL","Mango Workspace")[:64],
+                    bulletin=dict(message) if message else None)
+
+
+
 def rows(c, sql, *args):
     return [dict(r) for r in c.execute(sql, args)]
 
@@ -158,6 +209,7 @@ def me(req: Request):
             name,
             name,
         )
+        projects=[item for item in projects if s.member_active(c,item["id"],name)]
         for item in projects:
             saved=c.execute("SELECT pin FROM personal WHERE project=? AND name=?",(item["id"],name)).fetchone()
             item["pin"]=bool(saved and saved[0])
@@ -166,6 +218,7 @@ def me(req: Request):
         projects.sort(key=lambda item:(item["archived"],not item["pin"]))
         providers, online = assist.providers(c, name)
         return dict(
+            uiVersion=2,
             runtimeTools=json.loads(c.execute("SELECT providers FROM worker WHERE id=1").fetchone()[0]).get("tools",{}) if online else {},
             cloudLimit=int(os.getenv("DAILY_CLOUD_TASKS", "10")),
             user=name,
@@ -254,7 +307,7 @@ def project(req: Request, pid: str):
                 "SELECT v.rev,v.ts,v.author,v.note,m.label FROM versions v LEFT JOIN marks m ON m.project=v.project AND m.rev=v.rev WHERE v.project=? ORDER BY v.rev DESC",
                 pid,
             ),
-            members=[dict(m,rights=s.permissions(c,pid,m["name"]) if p["role"]=="owner" else {}) for m in rows(c,"SELECT name,role FROM members WHERE project=?",pid)],
+            members=[dict(m,absent=s.absent_until(c,m["name"]),rights=s.permissions(c,pid,m["name"]) if p["role"]=="owner" else {}) for m in rows(c,"SELECT name,role FROM members WHERE project=?",pid)],
             events=rows(
                 c,
                 "SELECT ts,author,note FROM events WHERE project=? ORDER BY id DESC LIMIT 60",
@@ -405,6 +458,8 @@ class Member(Input):
     snapshot: bool = False
     tools: bool = False
     future: bool = False
+    until: int | None = Field(default=None,ge=1,le=2**40)
+    reason: str = Field(default="",max_length=120)
     limit: int | None = Field(default=None,ge=0,le=1000000)
 
 
@@ -413,6 +468,7 @@ def revoke(c,pid,name):
     c.execute("DELETE FROM delegates WHERE project=? AND replacement=?",(pid,name))
     c.execute("DELETE FROM reviews WHERE project=? AND reviewer=?",(pid,name))
     c.execute("DELETE FROM presentations WHERE project=? AND speaker=?",(pid,name))
+    c.execute("INSERT OR IGNORE INTO former_members SELECT project,name FROM members WHERE project=? AND name=?",(pid,name))
     c.execute("DELETE FROM members WHERE project=? AND name=?", (pid,name))
     c.execute(
         "UPDATE jobs SET status='cancelled',answer='',lease=NULL WHERE project=? AND author=? AND status IN ('running','queued')",
@@ -432,15 +488,33 @@ def members(req: Request, pid: str, d: Member):
         if d.folder:
             files.path(d.folder)
             files.check_secrets(d.folder)
-        old=s.permissions(c,pid,d.name)
-        revoke(c,pid,d.name)
-        if d.role != "remove":
-            c.execute("INSERT INTO members VALUES(?,?,?)", (pid, d.name, d.role))
-            rules=d.model_dump(exclude={"role","name"})
-            if d.future:
-                rules["since"]=old.get("since", c.execute("SELECT value FROM task_counter WHERE id=1").fetchone()[0])
-            c.execute("INSERT INTO permissions VALUES(?,?,?)",(pid,d.name,json.dumps(rules)))
-        s.audit(c, pid, user, f"Доступ · {d.name} · {d.role}")
+        if d.until is not None and d.until<=s.now() and d.role!="remove":
+            s.error("Укажите будущий срок доступа")
+        files.check_secrets(d.reason)
+        current=c.execute("SELECT role FROM members WHERE project=? AND name=?",(pid,d.name)).fetchone()
+        prior=s.permissions(c,pid,d.name)
+        active=current and (prior.get("until") or 2**63)>s.now()
+        rules=d.model_dump(exclude={"role","name"})
+        returning=current or c.execute("SELECT 1 FROM former_members WHERE project=? AND name=?",(pid,d.name)).fetchone()
+        if returning:
+            for key in ("shell","ollama"):
+                if key not in d.model_fields_set:
+                    rules[key]=bool(active and prior.get(key,False))
+        if d.future:
+            series=c.execute("SELECT value FROM task_counter WHERE id=1").fetchone()[0]
+            rules["since"]=prior.get("since",series) if active else series
+        rules["reviewAfter"]=s.now()+90*86400
+        # A routine confirmation must not discard active reviews or cancel jobs.
+        renewal=(active and current["role"]==d.role and
+                 all(prior.get(k)==v for k,v in rules.items() if k not in ("reviewAfter","reason","until")))
+        if renewal:
+            c.execute("UPDATE permissions SET config=? WHERE project=? AND name=?",(json.dumps(rules),pid,d.name))
+        else:
+            revoke(c,pid,d.name)
+            if d.role != "remove":
+                c.execute("INSERT INTO members VALUES(?,?,?)", (pid, d.name, d.role))
+                c.execute("INSERT INTO permissions VALUES(?,?,?)",(pid,d.name,json.dumps(rules)))
+        s.audit(c, pid, user, f"Доступ · {d.name} · {d.role}"+(" · "+d.reason if d.reason else ""))
     return {"ok": True}
 
 
@@ -605,7 +679,7 @@ def cancel(req: Request, pid: str, jid: str):
         user = s.user(c, req)
         p = s.role(c, user, pid, "edit")
         if not c.execute(
-            "UPDATE jobs SET status='cancelled',answer='Отменено участником',lease=NULL WHERE project=? AND id=? AND (author=? OR ?=1) AND status IN ('queued','running')",
+            "UPDATE jobs SET status='cancelled',answer=CASE WHEN status='queued' THEN 'Отменено до передачи исполнителю' ELSE 'Отменено участником' END,lease=NULL WHERE project=? AND id=? AND (author=? OR ?=1) AND status IN ('queued','running')",
             (pid, jid, user, int(p["role"] == "owner")),
         ).rowcount:
             s.error("Уже завершено или нет доступа", 409)
